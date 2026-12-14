@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="674" viewBox="0 0 1200 674" role="img" aria-labelledby="title desc">
   <title id="title">Choose a mode, then check scope</title>
-  <desc id="desc">Choose standard reading and comparison by default. In strict audit and handoff, use records, a six-column technical findings table, checkpoints, and Schema 1 handoff as needed. Both modes pause above 10 authorized candidate documents or above 300 known physical PDF pages. Record unknown pages as unknown. Skip the pause only with explicit full-read approval or when actually resuming from an existing inventory. Both modes read each document and check text and representative figures as needed. Isolation depends on the host and authorization. For design invalidity studies, review the issues, parties' arguments and objections, evidence combinations, and figures. Confirm the outcome in the final operative part.</desc>
+  <desc id="desc">Choose standard reading and comparison by default. In strict audit and handoff, use records, a six-column technical findings table, checkpoints, and Schema 1 handoff as needed. Both modes pause above 10 authorized candidate documents or above 300 known physical PDF pages. Wait for confirmation of scope, depth, and batching. Record unknown pages as unknown. Skip the pause only when the user explicitly asks to read the full set directly, says “no confirmation needed,” or asks to read the full set without a preview, or when actually resuming from an existing inventory. Both modes read each document and check text and representative figures as needed. Isolation depends on the host and authorization. For design invalidity studies, review the issues, parties' arguments and objections, evidence combinations, and figures. Confirm the outcome in the final operative part.</desc>
   <rect x="1" y="1" width="1198" height="672" rx="16" fill="#FBF8F3" stroke="#DDD3C2" stroke-width="2"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
     <text x="56" y="98" font-size="44" font-weight="750">Choose a mode, then check scope</text>
@@ -20,22 +20,22 @@
         <tspan x="646" dy="32">6-column table, checkpoints or Schema 1</tspan>
       </text>
     </g>
-    <path d="M316 268v15h568v-15 M600 283v17m-7-7 7 7 7-7" fill="none" stroke="#1F6558" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M316 268v15h568v-15 M600 283v17m-7-7 7 7 7-7" fill="none" stroke="#18584C" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
     <g id="scope-check">
       <rect x="56" y="302" width="1088" height="161" rx="10" fill="#FBF8F3" stroke="#B23A2A" stroke-width="2"/>
       <text x="78" y="345" font-size="36" font-weight="700">Shared scope check</text>
       <text x="1120" y="343" text-anchor="end" font-size="23" font-weight="750" fill="#B23A2A">&gt; 10 originals or &gt; 300 known physical PDF pages</text>
       <text x="78" y="381" font-size="22">
         <tspan x="78">Count authorized originals only. Preview the file list, titles and application clues.</tspan>
-        <tspan x="78" dy="32">Wait for scope and batching. Record unknown page counts as unknown.</tspan>
-        <tspan x="78" dy="32">Skip the pause only for an approved full read or a real resume from an existing inventory.</tspan>
+        <tspan x="78" dy="32">Wait for scope, depth, and batching. Record unknown page counts as unknown.</tspan>
+        <tspan x="78" dy="32">Skip only for “read all now,” “no confirmation needed,” “read all without preview,” or resuming from a list.</tspan>
       </text>
     </g>
-    <path d="M600 463v29m-7-7 7 7 7-7" fill="none" stroke="#1F6558" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M600 463v29m-7-7 7 7 7-7" fill="none" stroke="#18584C" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
     <g id="source-review">
       <rect x="56" y="494" width="1088" height="131" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
       <text x="78" y="536" font-size="36" font-weight="700">Read and verify each document</text>
-      <path d="M600 554v57" stroke="#1F6558" stroke-width="2"/>
+      <path d="M600 554v57" stroke="#18584C" stroke-width="2.8"/>
       <text x="78" y="572" font-size="22">
         <tspan x="78">Check source text and key figures as needed.</tspan>
         <tspan x="78" dy="32">Isolation depends on the host and authorization.</tspan>

@@ -17,17 +17,17 @@
     <rect x="675" y="84" width="469" height="245" rx="10" fill="#F3EDE2" stroke="#6B5F52" stroke-width="2"/>
     <rect x="660" y="74" width="471" height="243" rx="10" fill="#FBF8F3" stroke="#6B5F52" stroke-width="2"/>
     <rect x="661" y="75" width="469" height="58" rx="9" fill="#F3EDE2"/>
-    <path d="M660 133h471" stroke="#6B5F52" stroke-width="2"/>
+    <path d="M660 133h471" stroke="#52473C" stroke-width="2.6"/>
     <text x="687" y="112" font-size="23" font-weight="700">Fictional text-only specimen</text>
-    <path d="M685 192h421m-421 52h421" fill="none" stroke="#6B5F52"/>
+    <path d="M685 192h421m-421 52h421" fill="none" stroke="#52473C" stroke-width="2.6"/>
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700" fill="#1F6558">
       <text x="687" y="171">[0021] E02</text>
       <text x="687" y="223">Claim 1 E05</text>
       <text x="687" y="275" fill="#B23A2A">[0023] E04</text>
     </g>
-    <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M823 164h25m-6-6 6 6-6 6 M823 216h25m-6-6 6 6-6 6" stroke="#1F6558"/>
-      <path d="M823 268h25m-6-6 6 6-6 6" stroke="#B23A2A"/>
+    <g fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M823 164h25m-6-6 6 6-6 6 M823 216h25m-6-6 6 6-6 6" stroke="#18584C"/>
+      <path d="M823 268h25m-6-6 6 6-6 6" stroke="#A32F20"/>
     </g>
     <g font-size="22" font-weight="650">
       <text x="864" y="171">F02 Outlet / F03 Clip</text>
