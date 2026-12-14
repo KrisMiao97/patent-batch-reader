@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "fictional": true,
+  "sources": [
+    {
+      "id": "teaching-fig1",
+      "publication": null,
+      "publication_note": "合成占位图，无专利公开号。",
+      "version": "虚构教学第1版",
+      "path": "figure-1.png",
+      "sha256": "1f7d04ce03efa86a861d10a52bfd57c98116fe397e97d9101cdd997d86afff04"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "E-FIG1",
+      "source_id": "teaching-fig1",
+      "locations": [
+        "图1，教学平面占位图"
+      ],
+      "kind": "disclosure",
+      "statement": "蓝色过滤片横在矩形风道两侧壁之间。",
+      "media_kind": "image",
+      "conditions": {
+        "state": "not_applicable",
+        "values": [],
+        "reason": "仅记录合成平面示意中的静态位置。"
+      },
+      "visual_review": {
+        "checked": true,
+        "reviewer": "合成教学记录作者",
+        "observation": "占位图的蓝色条带自上侧壁延伸至下侧壁；该声明仅作程序夹具。"
+      }
+    }
+  ]
+}

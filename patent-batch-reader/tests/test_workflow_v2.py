@@ -1,0 +1,2538 @@
+"""Operational regression cases. No claim of model comprehension evaluation."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+import io
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import unittest
+from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
+import zipfile
+import zlib
+from types import SimpleNamespace
+from threading import Barrier
+
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = SKILL_ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import reader_tools as rt
+import workflow_v2 as wf
+import materials as mt
+from build_handoff import fact_table
+
+
+REMOVED_GUIDE = "focused-research.md"
+RELEASE_PATHS = frozenset("""
+SKILL.md
+MAINTENANCE.md
+agents/openai.yaml
+examples/air-fryer/analysis.md
+examples/air-fryer/catalog.json
+examples/air-fryer/manifest.jsonl
+examples/air-fryer/source.txt
+examples/eval-cases/01-multiple-dependent-claim/prompt.md
+examples/eval-cases/01-multiple-dependent-claim/rubric.json
+examples/eval-cases/01-multiple-dependent-claim/source.txt
+examples/eval-cases/02-divisional-cover-only/prompt.md
+examples/eval-cases/02-divisional-cover-only/rubric.json
+examples/eval-cases/02-divisional-cover-only/source.txt
+examples/eval-cases/03-dual-indep-mutually-exclusive/prompt.md
+examples/eval-cases/03-dual-indep-mutually-exclusive/rubric.json
+examples/eval-cases/03-dual-indep-mutually-exclusive/source.txt
+examples/eval-cases/04-partial-figures-handoff/analysis.md
+examples/eval-cases/04-partial-figures-handoff/catalog.json
+examples/eval-cases/04-partial-figures-handoff/figure-1.png
+examples/eval-cases/04-partial-figures-handoff/manifest.jsonl
+examples/eval-cases/04-partial-figures-handoff/prompt.md
+examples/eval-cases/04-partial-figures-handoff/rubric.json
+examples/eval-cases/04-partial-figures-handoff/source.txt
+examples/eval-cases/05-divisional-official-filing-date/prompt.md
+examples/eval-cases/05-divisional-official-filing-date/rubric.json
+examples/eval-cases/05-divisional-official-filing-date/source.txt
+examples/eval-cases/README.md
+examples/session/analysis.md
+examples/session/checkpoint-state.json
+examples/session/manifest.jsonl
+examples/session/source.txt
+examples/session/topics.jsonl
+references/automation.md
+references/behavior-cases.md
+references/design-invalidity-study.md
+references/distillation-validation.md
+references/drafting-study.md
+references/evidence-handoff.md
+references/reading-method.md
+references/records.md
+references/review-and-synthesis.md
+references/workflow-v2.md
+scripts/build_handoff.py
+scripts/dispatch_prompt.py
+scripts/evidence_handoff.py
+scripts/materials.py
+scripts/reader_tools.py
+scripts/workflow_v2.py
+tests/test_build_handoff.py
+tests/test_dispatch_prompt.py
+tests/test_reader_tools.py
+tests/test_render_pages.py
+tests/test_workflow_v2.py
+""".strip().splitlines())
+RELEASE_MARKDOWN = frozenset(path for path in RELEASE_PATHS if path.endswith(".md"))
+SCALE_RULE = (
+    "requires_confirmation: true", "必须立刻停止", "不得调用", "preflight", "等待用户确认",
+    "文件夹路径", "总结核心方案", "全量直接跑", "断点续读",
+    "10 份", "11 份", "300 页", "301 页", "页数未知", "或派发初读", "全读不授予并行",
+)
+SCALE_TRIGGER = (
+    "超过 10 份，或已知 PDF 物理页数合计超过 300 页，即触发；两项均未超过才不因规模停。"
+)
+FIGURE_RULE = (
+    "2–4 页", "代表件", "核对一致", "不得重复逐页", "必要图表", "差异", "扫描",
+    "加看对应原页", "不是严格模式硬上限",
+)
+
+
+def required_paragraph(test, document, heading, phrases):
+    """Require a whole instruction in the entry section, not scattered keywords."""
+    section = re.split(rf"(?m)^## {re.escape(heading)}\s*$", document, maxsplit=1)
+    test.assertEqual(len(section), 2, f"Missing document section: {heading}")
+    section = re.split(r"(?m)^## ", section[1], maxsplit=1)[0]
+    paragraphs = re.split(r"\n[ \t]*\n", section.strip())
+    matches = [p for p in paragraphs if all(phrase in p for phrase in phrases)]
+    test.assertTrue(matches, f"No complete instruction in {heading!r}: {phrases!r}")
+    return matches[0]
+
+
+def required_scale_paragraph(test, document, heading):
+    paragraph = required_paragraph(test, document, heading, SCALE_RULE)
+    # Start at a sentence boundary so a negation prefixed to the trigger
+    # cannot still satisfy the substring check.
+    test.assertRegex(paragraph, r"(?:^|。)" + re.escape(SCALE_TRIGGER))
+    return paragraph
+
+
+def release_files(root):
+    ignored = {".git", "node_modules", "__pycache__"}
+    paths = set()
+    for directory, subdirs, files in os.walk(root):
+        subdirs[:] = [name for name in subdirs if name.casefold() not in ignored]
+        for name in files:
+            path = Path(directory) / name
+            if name.casefold() != ".git" and path.suffix.casefold() != ".pyc":
+                paths.add(path.relative_to(root).as_posix())
+    return paths
+
+
+# Use a GFM lexer for Markdown syntax. Only validation of repository links and
+# GitHub's heading IDs is custom. Production tools do not use Node or Marked.
+MARKDOWN_TOKENS = r"""
+const fs = require("node:fs");
+const {pathToFileURL} = require("node:url");
+(async () => {
+  const options = {paths: [process.argv[2], process.cwd()]};
+  let modulePath;
+  try {
+    modulePath = require.resolve(process.argv[1], options);
+  } catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND" || !process.argv[3]) throw error;
+    modulePath = require.resolve(process.argv[3], options);
+  }
+  const marked = await import(pathToFileURL(modulePath).href);
+  const docs = JSON.parse(fs.readFileSync(0, "utf8"));
+  const result = Object.fromEntries(Object.entries(docs).map(([file, source]) => {
+    const headings = [], links = [], html = [];
+    marked.walkTokens(marked.lexer(source, {gfm: true}), token => {
+      if (token.type === "heading") headings.push(marked.Parser.parseInline(token.tokens));
+      if (token.type === "link" || token.type === "image") links.push(token.href);
+      if (token.type === "html") html.push(token.raw);
+    });
+    return [file, {headings, links, html}];
+  }));
+  process.stdout.write(JSON.stringify(result));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def markdown_tokens(documents, skill_root=SKILL_ROOT):
+    bundled = (Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node")
+    bundled_node = bundled / "bin" / ("node.exe" if os.name == "nt" else "node")
+    bundled_marked = bundled / "node_modules/marked"
+    node = str(bundled_node) if bundled_node.is_file() else shutil.which("node")
+    if node is None:
+        raise AssertionError("Markdown link regression requires an installed Node.js and Marked (GFM).")
+    override = os.environ.get("PATENT_READER_MARKED_MODULE")
+    fallback = str(bundled_marked) if not override and bundled_marked.is_dir() else ""
+    result = subprocess.run([node, "-e", MARKDOWN_TOKENS, override or "marked", str(skill_root), fallback],
+                            input=json.dumps(documents),
+                            encoding="utf-8", capture_output=True, timeout=30)
+    if result.returncode:
+        raise AssertionError("Markdown GFM parser failed. Set PATENT_READER_MARKED_MODULE to the "
+                             f"installed Marked package or entry point.\n{result.stderr}")
+    return json.loads(result.stdout)
+
+
+class HeadingText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+class HtmlAnchorIds(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.ids = set()
+
+    def handle_starttag(self, tag, attrs):
+        self.ids.update(value for key, value in attrs
+                        if value and (key == "id" or (tag == "a" and key == "name")))
+
+
+def heading_ids(headings):
+    used = set()
+    next_suffix = {}
+    for html in headings:
+        rendered = HeadingText()
+        rendered.feed(html)
+        rendered.close()
+        title = "".join(rendered.parts).lower()
+        # Preserve letters (including Han), numbers, marks, hyphens and
+        # underscores. A run of ASCII spaces makes a run of hyphens.
+        slug = "".join(ch for ch in title if ch in " _-" or unicodedata.category(ch)[0] in "LMN")
+        slug = slug.replace(" ", "-")
+        candidate = slug
+        while candidate in used:
+            index = next_suffix.get(slug, 1)
+            next_suffix[slug] = index + 1
+            candidate = f"{slug}-{index}"
+        used.add(candidate)
+    return used
+
+
+def exact_document_path(root, source, relative, *, from_root=False):
+    current = root if from_root else source.parent if relative else source
+    if from_root:
+        relative = relative.removeprefix("/")
+    if not relative:
+        return current
+    if "\\" in relative or relative.startswith("/"):
+        raise ValueError("invalid relative path")
+    for part in relative.split("/"):
+        if part == "..":
+            if current == root:
+                raise ValueError("relative path leaves the scanned tree")
+            current = current.parent
+        elif part not in ("", "."):
+            if not current.is_dir():
+                raise ValueError(f"not a directory: {current.name}")
+            names = {item.name for item in current.iterdir()}
+            if part not in names:
+                detail = "path component case mismatch" if any(
+                    name.casefold() == part.casefold() for name in names
+                ) else "missing path component"
+                raise ValueError(f"{detail}: {part}")
+            current /= part
+    return current
+
+
+def markdown_link_issues(root, parsed):
+    ids = {}
+    for name, tokens in parsed.items():
+        custom = HtmlAnchorIds()
+        custom.feed("\n".join(tokens["html"]))
+        custom.close()
+        ids[name] = heading_ids(tokens["headings"]) | custom.ids
+    issues = []
+    for source, tokens in parsed.items():
+        for href in tokens["links"]:
+            try:
+                url = urlsplit(href)
+                if url.scheme or url.netloc:
+                    continue
+                target = exact_document_path(root, root / source, unquote(url.path, errors="strict"),
+                                             from_root=url.path.startswith("/"))
+                fragment = unquote(url.fragment, errors="strict")
+                if fragment and target.is_dir():
+                    target = exact_document_path(root, target / "_", "README.md")
+                if fragment and fragment not in ids.get(target.relative_to(root).as_posix(), set()):
+                    raise ValueError(f"unknown fragment: {fragment}")
+            except ValueError as exc:
+                issues.append((source, href, str(exc)))
+    return issues
+
+
+def fixed_pdf(page_count=2, content=None, *, compress=False, image=False):
+    """Stable PDF fixture with classic xref and no third-party writer."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               f"<< /Type /Pages /Count {page_count} /Kids [".encode()
+               + b" ".join(f"{n} 0 R".encode() for n in range(3, 3 + page_count)) + b"] >>"]
+    for _ in range(page_count):
+        page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200]"
+        if content is not None:
+            page += f" /Contents {3 + page_count} 0 R".encode()
+            if image:
+                page += f" /Resources << /XObject << /I {4 + page_count} 0 R >> >>".encode()
+            else:
+                page += f" /Resources << /Font << /F1 {4 + page_count} 0 R >> >>".encode()
+        objects.append(page + b" >>")
+    if content is not None:
+        data = zlib.compress(content) if compress else content
+        objects.append(f"<< /Length {len(data)}".encode() +
+                       (b" /Filter /FlateDecode" if compress else b"") +
+                       b" >>\nstream\n" + data + b"\nendstream")
+        if image:
+            objects.append(b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 "
+                           b"/ColorSpace /DeviceRGB /Length 12 >>\nstream\n"
+                           + b"\xfa\x00\x00" * 4 + b"\nendstream")
+        else:
+            objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    pdf, offsets = bytearray(b"%PDF-1.4\n"), []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
+    start = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode())
+    pdf.extend(b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets))
+    pdf.extend(f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode())
+    return bytes(pdf)
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.source = self.root / "原文.txt"
+        self.source.write_text("[0001] 阀片位于壶嘴内，倒水时打开。\r\n图1。", encoding="utf-8", newline="")
+        self.analysis = self.root / "分析.md"
+        self.analysis.write_text("教学分析，非专利事实", encoding="utf-8")
+        self.manifest = self.root / "manifest.jsonl"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ref(self, path):
+        return {"path": str(path), "sha256": wf.digest_bytes(path.read_bytes())}
+
+    def row(self, tid="T1"):
+        ctx = {"question": "说明阀片动作", "scope": "教学材料完整文本", "instructions_version": "test-1"}
+        return {"schema_version": 2, "task_id": tid, "inclusion": "included", "context": ctx,
+                "dependencies_complete": True, "progress": {"text": "complete", "figures": "not_required",
+                "analysis": "complete", "self_review": "pending", "independent_review": "pending"},
+                "figures_not_required_reason": "本测试只检查记录，无实际图像判断",
+                "sources": [{"source_id": "raw", **self.ref(self.source)}], "author": "author",
+                "analysis": {**self.ref(self.analysis), "context_sha256": wf.fingerprint(ctx),
+                             "source_sha256": {"raw": self.ref(self.source)["sha256"]}},
+                "evidence": [], "reviews": [], "required_materials": [], "blockers": []}
+
+    def save(self, rows, path=None):
+        path = path or self.manifest
+        path.write_bytes(b"\n".join(wf.canonical(r) for r in rows) + b"\n")
+        return path
+
+    def codes(self, result):
+        return {i["code"] for i in result["issues"]}
+
+    def test_mixed_dimensions_and_derived_summary(self):
+        row = self.row()
+        row["progress"].update(figures="pending", analysis="needs_revision")
+        self.save([row])
+        check = rt.check(self.manifest)
+        self.assertEqual(check["tasks"][0]["progress"]["text"], "complete")
+        self.assertEqual(check["tasks"][0]["status"], "needs_revision")
+        self.assertEqual(len(rt.plan(check)["queues"]["revise"]), 1)
+
+    def test_context_change_invalidates_unchanged_analysis(self):
+        row = self.row()
+        self.save([row])
+        self.assertEqual(rt.check(self.manifest)["issues"], [])
+        row["context"]["question"] = "学习权项写法"
+        self.save([row])
+        self.assertIn("analysis_context_changed", self.codes(rt.check(self.manifest)))
+
+    def test_source_change_even_after_source_record_refreshed(self):
+        row = self.row()
+        self.source.write_text("修改后的原文", encoding="utf-8")
+        row["sources"][0].update(self.ref(self.source))
+        self.save([row])
+        self.assertIn("analysis_sources_changed", self.codes(rt.check(self.manifest)))
+
+    def test_required_figures_and_summary_conflict(self):
+        row = self.row()
+        row["required_materials"] = [{"id": "图1", "source_id": "raw", "checked": False}]
+        row["status"] = "independently_reviewed"
+        self.save([row])
+        self.assertTrue({"summary_conflict", "material_conflict"}.issubset(self.codes(rt.check(self.manifest))))
+        row["progress"]["figures"] = "complete"
+        self.save([row])
+        self.assertIn("incomplete_material", self.codes(rt.check(self.manifest)))
+
+    def test_migration_preserves_unknown_original_and_paths(self):
+        old = {"schema_version": 1, "task_id": "T1", "status": "read", "sources": [{"source_id": "raw", "path": "原文.txt", "sha256": self.ref(self.source)["sha256"]}]}
+        self.save([old])
+        original = self.manifest.read_bytes()
+        target = self.root / "migrated" / "manifest.jsonl"
+        wf.migrate(self.manifest, target)
+        row = wf.rows(target)[0]
+        self.assertEqual(row["legacy_status"], "read")
+        self.assertEqual(set(row["progress"].values()), {"unknown"})
+        self.assertEqual(row["migration"]["original_record"], old)
+        self.assertEqual(Path(row["sources"][0]["path"]), self.source)
+        self.assertEqual(self.manifest.read_bytes(), original)
+        with self.assertRaises(FileExistsError):
+            wf.migrate(self.manifest, target)
+
+    def test_migrate_v2_keeps_actual_dimensions(self):
+        row = self.row()
+        row["migration"] = {"original_record": {"path": "original-relative.txt"}}
+        self.save([row])
+        target = self.root / "new.jsonl"
+        wf.migrate(self.manifest, target)
+        self.assertEqual(wf.rows(target)[0]["progress"], row["progress"])
+        self.assertEqual(wf.rows(target)[0]["migration"], row["migration"])
+
+    def test_locator_page_and_version_binding(self):
+        cache = mt.preflight(self.source, self.root / "cache")
+        row = self.row()
+        text_path = Path(cache["text_path"])
+        row["sources"].append({"source_id": "text", **self.ref(text_path), "derived_from": "raw", "conversion": cache["converter"]})
+        row["analysis"]["source_sha256"]["text"] = cache["text_sha256"]
+        row["evidence"] = [{"evidence_id": "E1", "source_id": "text", "source_sha256": cache["text_sha256"],
+                            "start": 0, "end": 6, "quote": "[0001]",
+                            "locator": {"map": self.ref(Path(cache["locator_path"])), "entry_id": "document"}}]
+        self.save([row])
+        self.assertEqual(rt.check(self.manifest)["issues"], [])
+        row["evidence"][0]["locator"]["page"] = 99
+        self.save([row])
+        self.assertIn("locator_mismatch", self.codes(rt.check(self.manifest)))
+        row["evidence"][0]["source_sha256"] = "0" * 64
+        self.save([row])
+        self.assertIn("stale_evidence", self.codes(rt.check(self.manifest)))
+
+    def test_dependency_impact_transitive_and_unrelated_preserved(self):
+        a, b = self.row("A"), self.row("B")
+        other = self.root / "other.md"
+        other.write_text("other", encoding="utf-8")
+        b["analysis"].update(self.ref(other))
+        self.save([a, b])
+        topics = self.save([{"topic_id": "one", "depends_on": ["analysis/A"], "dependencies_complete": True},
+                            {"topic_id": "two", "depends_on": ["topic/one"], "dependencies_complete": True},
+                            {"topic_id": "unrelated", "depends_on": ["analysis/B"], "dependencies_complete": True}], self.root / "topics.jsonl")
+        old = wf.snapshot(self.manifest, topics)
+        original_manifest = self.manifest.read_bytes()
+        self.analysis.write_text("revised", encoding="utf-8")
+        change = wf.impact(old, wf.snapshot(self.manifest, topics))
+        affected = {v["node"] for v in change["affected"]}
+        self.assertTrue({"analysis/A", "topic/one", "topic/two"}.issubset(affected))
+        self.assertNotIn("analysis/B", affected)
+        self.assertNotIn("topic/unrelated", affected)
+        self.assertEqual(self.manifest.read_bytes(), original_manifest)
+
+    def test_dependency_removed_and_incomplete_never_silent(self):
+        self.save([self.row()])
+        topics = self.save([{"topic_id": "one", "depends_on": ["analysis/T1"], "dependencies_complete": True}], self.root / "topics.jsonl")
+        old = wf.snapshot(self.manifest, topics)
+        self.save([{"topic_id": "one", "depends_on": [], "dependencies_complete": False}], topics)
+        current = wf.snapshot(self.manifest, topics)
+        delta = wf.impact(old, current)
+        self.assertIn("topic/one", delta["changed"])
+        self.assertIn("topic/one", delta["uncertain"])
+        self.assertIn("topic/one", wf.impact(current, current)["uncertain"])
+
+    def test_dependency_cycles_rejected(self):
+        self.save([self.row()])
+        topics = self.save([{"topic_id": "a", "depends_on": ["topic/b"], "dependencies_complete": True},
+                            {"topic_id": "b", "depends_on": ["topic/a"], "dependencies_complete": True}], self.root / "topics.jsonl")
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            wf.snapshot(self.manifest, topics)
+
+    def test_first_snapshot_stale_records_and_downstream_uncertainty(self):
+        row = self.row()
+        row["analysis"]["context_sha256"] = "0" * 64
+        self.save([row])
+        topics = self.save([{"topic_id": "dependent", "depends_on": ["analysis/T1"], "dependencies_complete": True}], self.root / "topics.jsonl")
+        snap = wf.snapshot(self.manifest, topics)
+        self.assertTrue(snap["issues"])
+        result = wf.impact(snap, snap)
+        self.assertIn("analysis/T1", result["uncertain"])
+        self.assertIn("topic/dependent", result["uncertain"])
+
+    def test_actual_locator_map_change_enters_impact(self):
+        self.test_locator_page_and_version_binding()
+        row = wf.rows(self.manifest)[0]
+        map_path = Path(row["evidence"][0]["locator"]["map"]["path"])
+        old = wf.snapshot(self.manifest)
+        data = wf.read_json(map_path)
+        data["entries"][0]["page"] = 2
+        map_path.write_bytes(wf.canonical(data))
+        delta = wf.impact(old, wf.snapshot(self.manifest))
+        self.assertIn("evidence/T1/E1", delta["changed"])
+
+    def state(self):
+        state = {"position": {"source_id": "raw", "locator": "[0001]末尾"},
+                 "next_entry": {"source_id": "raw", "locator": "图1对应说明"},
+                 "read_ranges": ["[0001]"], "terms": [{"term": "阀片", "meaning": "壶嘴内可动件"}],
+                 "claim_example_links": [], "conditions": ["倒水"], "conflicts": [], "open_questions": ["需核图1"]}
+        path = self.root / "state.json"
+        path.write_bytes(wf.canonical(state))
+        return path
+
+    def test_checkpoint_restores_relationships_and_flags_context_change(self):
+        row = self.row()
+        self.save([row])
+        original = self.manifest.read_bytes()
+        saved = wf.checkpoint(self.manifest, "T1", self.state(), self.root / "checkpoints")
+        restored = wf.resume(self.manifest, "T1", saved["path"])
+        self.assertFalse(restored["stale"])
+        self.assertEqual(restored["checkpoint"]["terms"][0]["term"], "阀片")
+        self.assertEqual(self.manifest.read_bytes(), original)
+        row["context"]["scope"] = "只研究权项"
+        self.save([row])
+        self.assertTrue(wf.resume(self.manifest, "T1", saved["path"])["stale"])
+
+    def test_checkpoint_rejects_stale_record_and_tampering(self):
+        self.save([self.row()])
+        saved = wf.checkpoint(self.manifest, "T1", self.state(), self.root / "checkpoints")
+        data = wf.read_json(saved["path"])
+        data["state"]["conditions"] = []
+        Path(saved["path"]).write_bytes(wf.canonical(data))
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            wf.resume(self.manifest, "T1", saved["path"])
+        self.source.write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "resolve task"):
+            wf.checkpoint(self.manifest, "T1", self.state(), self.root / "checkpoints")
+
+    def test_resume_checks_current_record_even_when_bytes_unchanged(self):
+        row = self.row()
+        self.save([row])
+        saved = wf.checkpoint(self.manifest, "T1", self.state(), self.root / "checkpoints")
+        row["analysis"]["context_sha256"] = "0" * 64
+        self.save([row])
+        result = wf.resume(self.manifest, "T1", saved["path"])
+        self.assertTrue(result["stale"])
+        self.assertIn("analysis_context_changed", self.codes(result))
+
+    def test_unconfirmed_claim_mapping_is_not_accepted(self):
+        self.test_locator_page_and_version_binding()
+        row = wf.rows(self.manifest)[0]
+        e = row["evidence"][0]
+        del e["locator"]["page"]
+        e["source_sha256"] = row["sources"][1]["sha256"]
+        map_path = Path(e["locator"]["map"]["path"])
+        data = wf.read_json(map_path)
+        data["entries"][0]["claim"] = "1"
+        map_path.write_bytes(wf.canonical(data))
+        e["locator"]["map"] = self.ref(map_path)
+        self.save([row])
+        self.assertIn("locator_unconfirmed", self.codes(rt.check(self.manifest)))
+
+    def test_preflight_cache_keys_integrity_and_readonly(self):
+        original = self.source.read_bytes()
+        first = mt.preflight(self.source, self.root / "cache")
+        with patch.object(mt, "extract", side_effect=AssertionError("must use cache")):
+            second = mt.preflight(self.source, self.root / "cache")
+        self.assertTrue(second["cache_hit"])
+        changed_options = mt.preflight(self.source, self.root / "cache", min_page_chars=30)
+        self.assertNotEqual(first["cache_directory"], changed_options["cache_directory"])
+        with patch.object(mt, "ENGINE", "new-converter"):
+            changed_converter = mt.preflight(self.source, self.root / "cache")
+        self.assertNotEqual(first["cache_directory"], changed_converter["cache_directory"])
+        self.assertEqual(original, self.source.read_bytes())
+        Path(first["text_path"]).write_text("damaged", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cache damaged"):
+            mt.preflight(self.source, self.root / "cache")
+
+    def test_docx_formula_table_image_and_no_fake_page(self):
+        path = self.root / "sample.docx"
+        xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><w:r><w:t>图1测试</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>单元格</w:t></w:r></w:p></w:tc></w:tr></w:tbl><m:oMath/></w:body></w:document>'
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+            archive.writestr("word/media/image1.png", b"synthetic-media-only")
+        result = mt.preflight(path, self.root / "cache")
+        codes = {w["code"] for w in result["warnings"]}
+        self.assertIn("formula_or_object", codes)
+        notices = {w["code"] for w in result["notices"]}
+        migrated = {"tables_flattened", "figure_identity_unmapped", "docx_page_mapping_unavailable"}
+        self.assertTrue(migrated.issubset(notices))
+        self.assertTrue(migrated.isdisjoint(codes))
+        self.assertEqual(len(result["images"]), 1)
+        self.assertFalse(result["images"][0]["viewed"])
+        mapping = wf.read_json(result["locator_path"])
+        self.assertIsNone(mapping["entries"][0]["page"])
+
+    def test_pdf_physical_pages_empty_warning_and_no_partial_cache(self):
+        path = self.root / "blank.pdf"
+        path.write_bytes(fixed_pdf())
+        result = mt.preflight(path, self.root / "cache")
+        self.assertEqual([w["page"] for w in result["warnings"] if w["code"] == "low_text_page"], [1, 2])
+        with self.assertRaisesRegex(ValueError, "page limit"):
+            mt.preflight(path, self.root / "limited-cache", max_pages=1)
+        self.assertFalse((self.root / "limited-cache").exists())
+
+    def test_preflight_pdf_backend_matrix(self):
+        for index, selected in enumerate(mt.PREFLIGHT_BACKENDS):
+            absent = [ModuleNotFoundError("not installed", name=name) for name in mt.PREFLIGHT_BACKENDS[:index]]
+            with patch.object(mt, "probe_preflight_backend", side_effect=absent + [("1", selected)]) as probe:
+                self.assertEqual(mt.select_preflight_backend("auto"), (selected, "1", selected))
+                self.assertEqual([call.args[0] for call in probe.call_args_list], list(mt.PREFLIGHT_BACKENDS[:index+1]))
+            with patch.object(mt, "probe_preflight_backend", return_value=("1", selected)) as probe:
+                self.assertEqual(mt.select_preflight_backend(selected)[0], selected)
+                probe.assert_called_once_with(selected)
+        absent = ModuleNotFoundError("unavailable", name="pypdfium2")
+        with patch.object(mt, "probe_preflight_backend", side_effect=absent) as probe:
+            with self.assertRaises(mt.BackendUnavailable):
+                mt.select_preflight_backend("pypdfium2")
+            probe.assert_called_once_with("pypdfium2")
+        with patch.object(mt, "probe_preflight_backend", side_effect=ModuleNotFoundError("dependency", name="foreign")) as probe:
+            with self.assertRaisesRegex(ValueError, "dependency"):
+                mt.select_preflight_backend("auto")
+            probe.assert_called_once_with("pypdf")
+
+    def test_no_backend_fallback_on_bad_encrypted_or_over_limit_pdf(self):
+        path = self.root / "fixture.pdf"
+        fake = SimpleNamespace(PdfReader=lambda *a, **k: SimpleNamespace(is_encrypted=True))
+        for raw, adapter, text in [
+            (b"not a pdf", fake, "header/trailer"),
+            (fixed_pdf(), fake, "encrypted"),
+            (fixed_pdf(), SimpleNamespace(PdfReader=lambda *a, **k: SimpleNamespace(is_encrypted=False, pages=[1, 2])), "page limit"),
+        ]:
+            with self.subTest(text=text):
+                path.write_bytes(raw)
+                with patch.object(mt, "probe_preflight_backend", return_value=("stub", adapter)) as probe:
+                    with self.assertRaisesRegex(ValueError, text):
+                        mt.preflight(path, self.root / "cache", max_pages=1)
+                    probe.assert_called_once_with("pypdf")
+                self.assertFalse((self.root / "cache").exists())
+
+    def test_actual_available_preflight_adapters_and_resource_limits(self):
+        path = self.root / "word.pdf"
+        path.write_bytes(fixed_pdf(content=b"BT /F1 10 Tf 5 20 Td (A full text line exceeds threshold) Tj ET"))
+        media = self.root / "image.pdf"
+        media.write_bytes(fixed_pdf(content=b"q 20 0 0 20 1 1 cm /I Do Q", image=True))
+        found = []
+        for backend in mt.PREFLIGHT_BACKENDS:
+            try:
+                mt.select_preflight_backend(backend)
+            except mt.BackendUnavailable:
+                continue
+            found.append(backend)
+            with self.subTest(backend=backend):
+                result = mt.preflight(path, self.root / "cache", backend=backend)
+                self.assertEqual(result["converter"]["adapter"], backend)
+                self.assertEqual(result["warnings"], [])
+                self.assertIn("pdf_layout_unverified", {v["code"] for v in result["notices"]})
+                for choice, pattern in [({"max_text_bytes": 12}, "text|character"),
+                                         ({"max_images": 1}, "image count"),
+                                         ({"max_image_bytes": 4}, "image byte")]:
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        options = dict(choice)
+                        source = path if "max_text_bytes" in options else media
+                        mt.preflight(source, self.root / "bounded", backend=backend, **options)
+                    self.assertFalse((self.root / "bounded").exists())
+        self.assertTrue(found, "a real text backend is needed for this regression")
+
+    def test_pypdf_flate_is_bounded_before_get_data(self):
+        class Stream:
+            _data = zlib.compress(b"a" * 4096)
+            def get(self, field):
+                return "/FlateDecode"
+            def get_data(self):
+                raise AssertionError("must apply bounded precheck")
+        with self.assertRaisesRegex(mt.ExtractionLimit, "decoded PDF stream"):
+            mt.pypdf_stream(Stream(), 2000)
+
+    def test_preflight_snapshot_race_keeps_files_unpublished(self):
+        original = self.source.read_bytes()
+        extract = mt.extract
+        def mutate(path, options, raw, converter, adapter):
+            path.write_bytes(b"replacement")
+            self.assertEqual(raw, original)
+            return extract(path, options, raw, converter, adapter)
+        with patch.object(mt, "extract", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                mt.preflight(self.source, self.root / "cache")
+        self.assertEqual(list((self.root / "cache").iterdir()), [])
+
+    def test_preflight_rechecks_original_after_hit_and_lost_race(self):
+        original = self.source.read_bytes()
+        first = mt.preflight(self.source, self.root / "warm")
+        mt_verify = mt.verify_material_cache
+        def mutate(target, identity):
+            meta = mt_verify(target, identity)
+            self.source.write_bytes(b"changed on hit")
+            return meta
+        with patch.object(mt, "verify_material_cache", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                mt.preflight(self.source, self.root / "warm")
+        self.source.write_bytes(original)
+        rename = Path.rename
+        def competitor(staging, target):
+            if staging.name.startswith(".building-"):
+                import shutil
+                shutil.copytree(Path(first["cache_directory"]), target)
+                self.source.write_bytes(b"changed while competing")
+                raise FileExistsError(17, "competing writer")
+            return rename(staging, target)
+        with patch.object(Path, "rename", competitor):
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                mt.preflight(self.source, self.root / "racing")
+        self.assertEqual([p.name for p in (self.root / "racing").iterdir()], [Path(first["cache_directory"]).name])
+
+    def test_preflight_verified_old_notices_and_exact_files(self):
+        report = mt.preflight(self.source, self.root / "cache")
+        cache = Path(report["cache_directory"])
+        meta_path = cache / "manifest.json"
+        meta = wf.read_json(meta_path)
+        meta["warnings"].extend(meta.pop("notices"))
+        meta_path.write_bytes(wf.canonical(meta))
+        self.assertIn("figure_identity_unmapped", {v["code"] for v in mt.preflight(self.source, cache.parent)["notices"]})
+        (cache / "extra.txt").write_bytes(b"should not be trusted")
+        with self.assertRaisesRegex(ValueError, "file set"):
+            mt.preflight(self.source, cache.parent)
+        (cache / "extra.txt").unlink()
+        reparse = mt.is_reparse
+        with patch.object(mt, "is_reparse", side_effect=lambda p: p == meta_path or reparse(p)):
+            with self.assertRaisesRegex(ValueError, "redirected"):
+                mt.preflight(self.source, cache.parent)
+
+    def test_bom_native_locator_preserves_crlf_and_verifies_both_hashes(self):
+        text = "前😀\r\n后"
+        self.source.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+        row = self.row()
+        cache = mt.preflight(self.source, self.root / "bom-cache")
+        self.assertNotEqual(cache["text_sha256"], cache["source_sha256"])
+        path = Path(cache["locator_path"])
+        e = {"evidence_id": "bom", "source_id": "raw", "source_sha256": cache["source_sha256"],
+             "start": 1, "end": 5, "quote": "😀\r\n后",
+             "locator": {"map": self.ref(path), "entry_id": "document"}}
+        row["evidence"] = [e]
+        self.save([row])
+        self.assertEqual(rt.check(self.manifest)["issues"], [])
+        mapping = wf.read_json(path)
+        for key, code in [("text_sha256", "locator_version_changed"), ("source_sha256", "locator_original_unbound")]:
+            changed = dict(mapping, **{key: "0" * 64})
+            path.write_bytes(wf.canonical(changed))
+            e["locator"]["map"] = self.ref(path)
+            self.save([row])
+            self.assertIn(code, self.codes(rt.check(self.manifest)))
+
+    def test_cross_page_entry_ids_must_be_contiguous_and_confirmed(self):
+        row = self.row()
+        text = "甲乙\f\n丙丁\f\n戊己"
+        self.source.write_bytes(text.encode("utf-8"))
+        row["sources"][0].update(self.ref(self.source))
+        row["analysis"]["source_sha256"]["raw"] = self.ref(self.source)["sha256"]
+        path = self.root / "map.json"
+        mapping = {"source_sha256": self.ref(self.source)["sha256"], "text_sha256": self.ref(self.source)["sha256"],
+                   "entries": [{"id": f"page:{i}", "kind": "page", "page": i, "start": start, "end": start + 2}
+                               for i, start in enumerate((0, 4, 8), 1)]}
+        path.write_bytes(wf.canonical(mapping))
+        e = {"evidence_id": "cross", "source_id": "raw", "source_sha256": self.ref(self.source)["sha256"],
+             "start": 1, "end": 9, "quote": text[1:9],
+             "locator": {"map": self.ref(path), "entry_ids": ["page:1", "page:2", "page:3"]}}
+        row["evidence"] = [e]
+        self.save([row])
+        self.assertEqual(rt.check(self.manifest)["issues"], [])
+        for wrong in (["page:1", "page:3"], ["page:3", "page:2", "page:1"], ["page:1", "page:2"]):
+            e["locator"]["entry_ids"] = wrong
+            self.save([row])
+            self.assertIn("locator_span_mismatch", self.codes(rt.check(self.manifest)))
+        e["locator"]["entry_ids"] = ["page:1", "page:2", "page:3"]
+        mapping["entries"][1]["claim"] = "2"
+        path.write_bytes(wf.canonical(mapping))
+        e["locator"]["map"] = self.ref(path)
+        self.save([row])
+        self.assertIn("locator_unconfirmed", self.codes(rt.check(self.manifest)))
+        e["locator"]["entry_id"] = "page:1"
+        self.save([row])
+        self.assertIn("invalid_record", self.codes(rt.check(self.manifest)))
+
+    def test_xml_order_without_confirmation_but_official_paragraph_requires_it(self):
+        row = self.row()
+        text = self.source.read_bytes().decode("utf-8")
+        sha = self.ref(self.source)["sha256"]
+        m = {"source_sha256": sha, "text_sha256": sha, "entries": [
+            {"id": "paragraph:1", "kind": "paragraph", "mapping": "xml-order",
+             "paragraph": 1, "start": 0, "end": len(text)}]}
+        path = self.root / "map.json"
+        for mode, codes in [("xml-order", set()), ("official", {"locator_unconfirmed"})]:
+            m["entries"][0]["mapping"] = mode
+            path.write_bytes(wf.canonical(m))
+            row["evidence"] = [{"evidence_id": "xml-p", "source_id": "raw", "source_sha256": sha,
+                                "start": 0, "end": 6, "quote": text[:6],
+                                "locator": {"map": self.ref(path), "entry_id": "paragraph:1", "paragraph": 1}}]
+            self.save([row])
+            self.assertEqual(self.codes(rt.check(self.manifest)), codes)
+
+    def test_nonimage_requires_quote_and_missing_sha_is_explicit(self):
+        row = self.row()
+        row["evidence"] = [{"evidence_id": "simple", "source_id": "raw"}]
+        self.save([row])
+        result = rt.check(self.manifest)
+        self.assertIn("missing_evidence_quote", self.codes(result))
+        self.assertIn("source_sha256", next(v["detail"] for v in result["issues"] if v["code"] == "stale_evidence"))
+        row["required_materials"] = [{"id": "image", "source_id": "raw", "kind": "figure", "checked": False}]
+        row["progress"]["figures"] = "partial"
+        self.save([row])
+        self.assertNotIn("missing_evidence_quote", self.codes(rt.check(self.manifest)))
+
+    def test_identity_hash_is_frozen_and_decision_changes_propagate(self):
+        historical = wf.rows(SCRIPTS.parent / "examples/air-fryer/manifest.jsonl")[0]
+        frozen = "a83cd10fec3674512427c65dcc6c0b6eda8a8fde8f3014faf20e38e5808e67d9"
+        for row in [historical, dict(historical, decision_id=None), dict(historical, decision_id=" \t")]:
+            self.assertEqual(wf.fingerprint(wf.document_identity(row)), frozen)
+        row = self.row()
+        row["decision_id"] = "案001"
+        row["analysis"]["identity_sha256"] = wf.fingerprint(wf.document_identity(row))
+        self.save([row])
+        saved = wf.checkpoint(self.manifest, "T1", self.state(), self.root / "checkpoints")
+        before = wf.snapshot(self.manifest)
+        row["decision_id"] = "案002"
+        self.save([row])
+        after = wf.snapshot(self.manifest)
+        self.assertIn("analysis_identity_changed", self.codes(rt.check(self.manifest)))
+        self.assertIn("identity/T1", wf.impact(before, after)["changed"])
+        self.assertIn("identity_sha256", wf.resume(self.manifest, "T1", saved["path"])["changed_bindings"])
+
+    def test_snapshot_refuses_bad_graph_but_reports_stale(self):
+        base = self.row()
+        for change in [{"sources": [None]}, {"analysis": []}, {"reviews": [42]}, {"evidence": [{}]},
+                       {"evidence": [{"evidence_id": "bad", "source_id": "raw", "locator": {"map": []}}]},
+                       {"evidence": [{"evidence_id": "bad", "source_id": "raw", "locator": {"map": {"path": "map"}}}]}]:
+            with self.subTest(change=change):
+                self.save([dict(base, **change)])
+                with self.assertRaises(ValueError):
+                    wf.snapshot(self.manifest)
+        base["analysis"]["context_sha256"] = "0" * 64
+        self.save([base])
+        case = self.root / "out.json"
+        result = self.cli("snapshot", self.manifest, "--output", case)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(wf.read_json(case)["nodes"]["analysis/T1"]["complete"])
+        self.save([dict(base, evidence=[{}])])
+        result = self.cli("snapshot", self.manifest, "--output", self.root / "bad.json")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("evidence_id", json.loads(result.stderr)["error"])
+        self.assertFalse((self.root / "bad.json").exists())
+
+    def test_derived_from_separates_null_from_unknown_empty_self_and_cycle(self):
+        row = self.row()
+        row["sources"][0]["derived_from"] = None
+        self.save([row])
+        self.assertEqual(rt.check(self.manifest)["issues"], [])
+        self.assertEqual(wf.snapshot(self.manifest)["nodes"]["source/T1/raw"]["kind"], "source")
+        for parent, detail in [("", "nonempty"), ("stranger", "unknown"), ("raw", "self")]:
+            row["sources"][0]["derived_from"] = parent
+            self.save([row])
+            result = rt.check(self.manifest)
+            self.assertIn(detail, next(v["detail"] for v in result["issues"] if v["code"] == "invalid_derived_from"))
+        definitions = {"a": {"derived_from": "b"}, "b": {"derived_from": "a"}}
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            wf.derived_roots(definitions)
+
+    def test_init_manifest_stable_paths_and_collision_handling(self):
+        names = ["甲/同名", "乙/同名", "同目录/café", "同目录/cafe\u0301"]
+        originals = []
+        for name in names:
+            item = self.root / (name + ".txt")
+            item.parent.mkdir(exist_ok=True)
+            item.write_bytes(b"same bytes")
+            originals.append(item)
+        targets = [self.root / folder / "index.jsonl" for folder in ("one", "two", "three")]
+        first = self.batch_cli("init-manifest", *originals, "--output", targets[0])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        only_last = wf.rows(targets[0])
+        self.assertEqual(len({row["task_id"] for row in only_last}), 4)
+        self.assertEqual(len({row["sources"][0]["source_id"] for row in only_last}), 4)
+        for row in only_last:
+            self.assertNotIn("/", row["task_id"])
+            self.assertFalse(row["dependencies_complete"])
+            self.assertEqual(set(row["context"].values()), {None})
+            self.assertNotIn("\\", row["sources"][0]["path"])
+        self.assertEqual(self.batch_cli("check", targets[0]).returncode, 1)
+        self.assertIn("context_unknown", self.codes(rt.check(targets[0])))
+        second = self.batch_cli("init-manifest", *reversed(originals[:-1]), "--output", targets[1], "--question",
+                          "问题", "--scope", "范围", "--instructions-version", "版本")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.batch_cli("check", targets[1]).returncode, 0)
+        self.assertEqual({row["task_id"] for row in wf.rows(targets[1])},
+                         {row["task_id"] for row in only_last if "cafe\u0301" not in row["sources"][0]["path"]})
+        duplicate = self.batch_cli("init-manifest", originals[0], originals[0].parent, "--output", targets[2])
+        self.assertEqual(duplicate.returncode, 2)
+        self.assertIn("duplicate input", json.loads(duplicate.stderr)["error"])
+        self.assertFalse(targets[2].exists())
+        self.assertEqual(self.batch_cli("init-manifest", originals[0], "--output", targets[0]).returncode, 2)
+
+    def test_init_manifest_scan_errors_and_cross_volume_leave_no_output(self):
+        folder = self.root / "input"
+        folder.mkdir()
+        output = self.root / "new" / "manifest.jsonl"
+        def scan_error(path, *, followlinks, onerror):
+            onerror(PermissionError("cannot enumerate complete directory"))
+        with patch.object(wf.os, "walk", scan_error):
+            with self.assertRaisesRegex(PermissionError, "complete"):
+                wf.init_manifest([folder], output)
+        with patch.object(wf.os.path, "relpath", side_effect=ValueError("path is on mount")):
+            with self.assertRaisesRegex(ValueError, "cross.*drives"):
+                wf.init_manifest([self.source], output)
+        self.assertFalse(output.parent.exists())
+
+    def test_junction_and_reparse_rejected_for_scan_and_cache(self):
+        folder = self.root / "actual"
+        folder.mkdir()
+        (folder / "test.txt").write_bytes(b"source")
+        alias = self.root / "alias"
+        if os.name == "nt":
+            created = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                      f"New-Item -ItemType Junction -Path '{alias}' -Target '{folder}' -ErrorAction Stop"],
+                                     capture_output=True)
+            self.assertEqual(created.returncode, 0, created.stderr)
+        else:
+            alias.symlink_to(folder, target_is_directory=True)
+        try:
+            self.assertTrue(wf.is_reparse(alias))
+            for inputs in ([alias], [alias / "test.txt"]):
+                with self.assertRaisesRegex(ValueError, "junction"):
+                    wf.init_manifest(inputs, self.root / "out.jsonl")
+            with self.assertRaisesRegex(ValueError, "junction"):
+                mt.preflight(self.source, alias / "cache")
+            with self.assertRaisesRegex(ValueError, "junction"):
+                wf.write_new(alias / "out.json", b"outside")
+        finally:
+            alias.rmdir() if os.name == "nt" else alias.unlink()
+        self.assertEqual([f.name for f in folder.iterdir()], ["test.txt"])
+
+    def test_all_write_entrypoints_reject_skill_output_target(self):
+        self.save([self.row()])
+        rejected = SCRIPTS.parent / "must-not-be-created" / "test.json"
+        pdf = self.root / "small.pdf"
+        pdf.write_bytes(fixed_pdf())
+        for args in [("init-manifest", self.source, "--output", rejected),
+                     ("migrate", self.manifest, "--output", rejected),
+                     ("snapshot", self.manifest, "--output", rejected),
+                     ("checkpoint", self.manifest, "T1", self.state(), "--directory", rejected),
+                     ("preflight", self.source, "--cache-dir", rejected),
+                     ("render-pages", pdf, "--pages", "1", "--cache-dir", rejected)]:
+            with self.subTest(args=args[0]):
+                result = self.batch_cli(*args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("outside the skill", json.loads(result.stderr)["error"])
+        self.assertFalse(rejected.parent.exists())
+
+    def test_scale_preview_boundaries_filter_helpers_and_never_probe_11(self):
+        folder = self.root / "sources"
+        folder.mkdir()
+        originals = []
+        for number in range(11):
+            file = folder / f"CN123457{number:02}A_同一产品.pdf"
+            file.write_bytes(fixed_pdf(1))
+            originals.append(file)
+        (folder / "cache").mkdir()
+        (folder / "cache" / "text.txt").write_bytes(b"not an original")
+        (folder / "scope.md").write_bytes(b"not an original")
+        (folder / "catalog.json").write_bytes(b"not an original")
+        with patch.object(mt, "probe_pdf_page_count", side_effect=AssertionError("11 originals must not be probed")):
+            result = rt.scope_preview([folder])
+            self.assertTrue(result["requires_confirmation"])
+            self.assertEqual(result["candidate_count"], 11)
+            self.assertFalse(result["page_probe"])
+            self.assertEqual(len(result["possible_family_or_divisional_groups"][0]), 11)
+        for pages, wants_confirmation in [(300, False), (301, True)]:
+            with patch.object(mt, "probe_pdf_page_count", side_effect=[pages, *([None] * 9)]) as probe:
+                result = rt.scope_preview(originals[:10])
+                self.assertEqual(probe.call_count, 10)
+                self.assertIs(result["requires_confirmation"], wants_confirmation)
+                self.assertEqual(result["known_pdf_pages"], pages)
+                self.assertIsNone(result["candidates"][1]["pdf_pages"])
+        actual = rt.scope_preview(originals[:1])
+        self.assertEqual(actual["known_pdf_pages"], 1)
+
+    def test_calc_meta_validates_context_and_preserves_extra_keys_in_hash(self):
+        record = self.root / "record.json"
+        context = self.row()["context"]
+        context["legacy_extension"] = "pre-existing"
+        record.write_bytes(wf.canonical({"context": context}))
+        result = rt.calc_meta(self.source, record)
+        self.assertEqual(result["context_sha256"], wf.fingerprint(context))
+        self.assertEqual(result["notices"][0]["keys"], ["legacy_extension"])
+        for bad in (10, ["string"]):
+            context["scope"] = bad
+            record.write_bytes(wf.canonical({"context": context}))
+            reply = self.cli("calc-meta", self.source, "--record", record)
+            self.assertEqual(reply.returncode, 2)
+            self.assertIn("context.scope", json.loads(reply.stderr)["error"])
+        del context["scope"]
+        record.write_bytes(wf.canonical({"context": context}))
+        with self.assertRaisesRegex(ValueError, "context.scope"):
+            rt.calc_meta(self.source, record)
+
+    def test_rework_scan_reading_run_only_originals_and_explicit_notes(self):
+        folder = self.root / "renamed-reading-run"
+        folder.mkdir()
+        for index in range(8):
+            (folder / f"CN123456{index:02d}.pdf").write_bytes(fixed_pdf(2))
+        # A partial run may not yet have a manifest or scope file.
+        for name in ("issues.md", "patents/P/review.md", "synthesis/comparison.md"):
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"generated")
+        self.assertEqual(rt.scope_preview([folder])["candidate_count"], 8)
+        for name in ("manifest.jsonl", "topics.jsonl", "catalog.json", "handoff.json",
+                     "scope.md", "analysis.md", "review.md", "render/render.txt",
+                     "dispatch/prompt.txt", "cache/text.txt", "checkpoints/progress.md"):
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"generated")
+        result = self.cli("scope-preview", folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        preview = json.loads(result.stdout)
+        self.assertEqual(preview["candidate_count"], 8)
+        self.assertTrue(preview["page_probe"])
+        self.assertEqual(preview["known_pdf_pages"], 16)
+        self.assertFalse(preview["requires_confirmation"])
+        target = self.root / "initialized.jsonl"
+        result = self.cli("init-manifest", folder, "--output", target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(wf.rows(target)), 8)
+        # Explicit file paths override name/layout exclusions, never extension/path safety.
+        explicit = self.root / "explicit.jsonl"
+        self.assertEqual(self.cli("init-manifest", folder / "review.md", folder / "dispatch/prompt.txt",
+                                  "--output", explicit).returncode, 0)
+        self.assertEqual(len(wf.rows(explicit)), 2)
+        incoming = self.root / "incoming"
+        incoming.mkdir()
+        (incoming / "patents").mkdir()
+        (incoming / "patents" / "genuine.pdf").write_bytes(fixed_pdf(1))
+        self.assertEqual(rt.scope_preview([incoming])["known_pdf_pages"], 1)
+
+    def test_rework_pdfium_invalid_xref_rejected_in_preview_and_preflight(self):
+        class Handle:
+            raw = "native-doc"
+            def close(self):
+                pass
+            def __len__(self):
+                return 1
+            def __getitem__(self, index):
+                return self
+            def get_textpage(self):
+                return self
+            def count_chars(self):
+                return 30
+            def get_text_bounded(self, **kwargs):
+                return "Previously accepted as a healthy file"
+            def get_objects(self, **kwargs):
+                return []
+        calls = []
+        def valid_xref(handle):
+            calls.append(handle)
+            return 0
+        adapter = SimpleNamespace(PdfDocument=lambda *a, **k: Handle(),
+                                  raw=SimpleNamespace(FPDF_GetSecurityHandlerRevision=lambda handle: -1,
+                                                      FPDF_DocumentHasValidCrossReferenceTable=valid_xref,
+                                                      FPDF_PAGEOBJ_IMAGE=3))
+        path = self.root / "bad-xref.pdf"
+        path.write_bytes(fixed_pdf(1))
+        with patch.object(mt, "select_preflight_backend", return_value=("pypdfium2", "test", adapter)) as chosen:
+            self.assertIsNone(mt.probe_pdf_page_count(path))
+            with self.assertRaisesRegex(ValueError, "cross-reference|xref"):
+                mt.preflight(path, self.root / "must-not-cache")
+            self.assertEqual(chosen.call_count, 2)
+        self.assertEqual(calls, ["native-doc", "native-doc"])
+        self.assertFalse((self.root / "must-not-cache").exists())
+
+    def test_rework_reversed_quote_bad_graph_and_out_of_bounds_uncertainty(self):
+        row = self.row()
+        row["evidence"] = [{"evidence_id": "E", "source_id": "raw", "source_sha256": self.ref(self.source)["sha256"],
+                            "start": 8, "end": 1, "quote": "错误"}]
+        self.save([row])
+        topics = self.save([{"topic_id": "direct", "depends_on": ["evidence/T1/E"], "dependencies_complete": True},
+                            {"topic_id": "indirect", "depends_on": ["topic/direct"], "dependencies_complete": True}],
+                           self.root / "topics.jsonl")
+        output = self.root / "reversed.json"
+        result = self.cli("snapshot", self.manifest, "--topics", topics, "--output", output)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("invalid quote offsets: E", json.loads(result.stderr)["error"])
+        self.assertFalse(output.exists())
+        row["evidence"][0].update(start=1, end=999)
+        self.save([row])
+        snap = wf.snapshot(self.manifest, topics)
+        impacted = wf.impact(snap, snap)
+        for item in ("evidence/T1/E", "topic/direct", "topic/indirect", "analysis/T1", "task/T1"):
+            self.assertFalse(snap["nodes"][item]["complete"])
+            self.assertIn(item, impacted["uncertain"])
+
+    def test_rework_entry_ids_single_item_only_allows_physical_page(self):
+        row = self.row()
+        cache = mt.preflight(self.source, self.root / "cache-single")
+        path = Path(cache["locator_path"])
+        row["evidence"] = [{"evidence_id": "E", "source_id": "raw", "source_sha256": self.ref(self.source)["sha256"],
+                            "quote": "[0001]", "start": 0, "end": 6,
+                            "locator": {"map": self.ref(path), "entry_ids": ["document"]}}]
+        self.save([row])
+        self.assertIn("locator_span_mismatch", self.codes(rt.check(self.manifest)))
+        mapping = wf.read_json(path)
+        for page, accepted in [(None, False), (0, False), ("1", False), (True, False), (1, True)]:
+            mapping["entries"][0].update(kind="page", page=page)
+            path.write_bytes(wf.canonical(mapping))
+            row["evidence"][0]["locator"]["map"] = self.ref(path)
+            self.save([row])
+            with self.subTest(page=page):
+                self.assertIs("locator_span_mismatch" not in self.codes(rt.check(self.manifest)), accepted)
+
+    def test_rework_written_router_keeps_strict_isolation_conditional(self):
+        root = SCRIPTS.parent
+        self.assertFalse((root / "references" / REMOVED_GUIDE).exists())
+        self.assertTrue((root / "references/review-and-synthesis.md").is_file())
+        for name in ("review-and-synthesis.md", "behavior-cases.md"):
+            text = (root / "references" / name).read_text(encoding="utf-8")
+            with self.subTest(name=name):
+                self.assertNotIn("逐篇从原件重新派发", text)
+                self.assertNotIn("另一个版本新建子代理", text)
+                self.assertIn("仅在要求隔离", text)
+                self.assertIn("单会话顺读", text)
+
+    def test_rework_written_router_never_self_waives_confirmation(self):
+        root = SCRIPTS.parent
+        for name, heading in (("SKILL.md", "先选模式，再定规模"),
+                              ("references/reading-method.md", "先过规模门禁"),
+                              ("references/automation.md", "规模预览与建清单")):
+            document = (root / name).read_text(encoding="utf-8")
+            with self.subTest(path=name):
+                paragraph = required_scale_paragraph(self, document, heading)
+                self.assertNotIn("已给明确清单和阅读深度", document)
+                for phrase in SCALE_RULE:
+                    with self.subTest(missing=phrase):
+                        mutated = document.replace(paragraph, paragraph.replace(phrase, ""), 1)
+                        with self.assertRaises(AssertionError):
+                            required_scale_paragraph(self, mutated, heading)
+                for change in ("未" + SCALE_TRIGGER,
+                               SCALE_TRIGGER.replace("，或", "，且", 1),
+                               SCALE_TRIGGER.replace("合计超过", "合计不超过", 1),
+                               SCALE_TRIGGER.replace("两项均未超过", "两项均超过", 1)):
+                    with self.subTest(inverted=change), self.assertRaises(AssertionError):
+                        required_scale_paragraph(self, document.replace(SCALE_TRIGGER, change, 1), heading)
+
+    def test_rework_written_router_dedupes_family_figures_but_preserves_necessary_pages(self):
+        root = SCRIPTS.parent
+        for name, heading in (("SKILL.md", "先选模式，再定规模"),
+                              ("references/reading-method.md", "阅读范围随问题确定，并如实命名"),
+                              ("references/automation.md", "PDF 物理页渲染")):
+            document = (root / name).read_text(encoding="utf-8")
+            with self.subTest(path=name):
+                paragraph = required_paragraph(self, document, heading, FIGURE_RULE)
+                for phrase in FIGURE_RULE:
+                    with self.subTest(missing=phrase):
+                        mutated = document.replace(paragraph, paragraph.replace(phrase, ""), 1)
+                        with self.assertRaises(AssertionError):
+                            required_paragraph(self, mutated, heading, FIGURE_RULE)
+
+    def test_divisional_filing_date_rule_rejects_cover_only_inferences(self):
+        document = (SCRIPTS.parent / "references/reading-method.md").read_text(encoding="utf-8")
+        heading = "权项引用与分案证据"
+        reversed_rules = {
+            "中国分案封面（22）栏可沿用原申请日。": "中国分案封面（22）栏就是分案实际递交日。",
+            "母子该栏同日不能证明同日递交。": "母子该栏同日证明同日递交。",
+            "用（62）核对分案关系和原申请数据。": "（62）记录分案实际递交日期。",
+            "新申请号可供查档，公开日不是递交证据。": "从新申请号和公开日推定递交日。",
+            "实际递交日须引用明确记载该次递交事件及日期的官方记录；未载明则待查。":
+                "实际递交日可从案号年份或封面日期补齐。",
+        }
+
+        def require_rule(text):
+            paragraph = required_paragraph(self, text, heading, reversed_rules)
+            for sentence in reversed_rules:
+                self.assertRegex(paragraph, r"(?:^|。)" + re.escape(sentence))
+
+        require_rule(document)
+        for sentence, inversion in reversed_rules.items():
+            for replacement in ("", inversion):
+                with self.subTest(sentence=sentence, replacement=replacement), self.assertRaises(AssertionError):
+                    require_rule(document.replace(sentence, replacement, 1))
+
+    def test_design_teaching_example_cannot_supply_evidence_for_another_case(self):
+        document = (SCRIPTS.parent / "references/design-invalidity-study.md").read_text(encoding="utf-8")
+        heading = "示例：两案都接受换把手，为什么结果不同"
+        guard = "分析其他案件时，只用本题材料支持判断，不以本例作证。"
+        source = ("练习决定甲（教学专利 EX-LAMP-A）",
+                  "练习决定乙（教学专利 EX-LAMP-B）",
+                  "决定、编号、产品和证据均为虚构",
+                  "A、B 段为练习定位",
+                  "完整复核须取决定正文和图件")
+
+        def require_boundary(text):
+            paragraph = required_paragraph(self, text, heading, (*source, guard))
+            self.assertRegex(paragraph, r"(?:^|。)" + re.escape(guard))
+            required_paragraph(self, text, heading,
+                               ("评价整机异同", "不等于能无效", "不等于把手不重要", "新案设计、证据与原图"))
+
+        require_boundary(document)
+        for replacement in ("", "分析其他案件时，可引用本例作证。"):
+            with self.subTest(replacement=replacement), self.assertRaises(AssertionError):
+                require_boundary(document.replace(guard, replacement, 1))
+
+    def test_divisional_eval_fixtures_separate_cover_dates_from_official_event(self):
+        # The paths come from the release inventory, which also covers the flat WorkBuddy layout.
+        def fixture_directory(case):
+            sources = [path for path in map(Path, RELEASE_PATHS)
+                       if path.name == "source.txt" and path.parent.name == case]
+            self.assertEqual(len(sources), 1, case)
+            return SCRIPTS.parent / sources[0].parent
+
+        negative = fixture_directory("02-divisional-cover-only")
+        positive = fixture_directory("05-divisional-official-filing-date")
+        cover_only = (negative / "source.txt").read_text(encoding="utf-8")
+        with_event = (positive / "source.txt").read_text(encoding="utf-8")
+        source_marker = "【分案封面摘录】"
+        receipt_marker = "【模拟官方电子案卷｜递交回执｜条目 03】"
+        self.assertIn(source_marker, cover_only)
+        self.assertIn(source_marker, with_event)
+        self.assertNotIn(receipt_marker, cover_only)
+        self.assertIn(receipt_marker, with_event)
+        cover = cover_only.split(source_marker, 1)[1].strip()
+        positive_cover, receipt = with_event.split(source_marker, 1)[1].split(receipt_marker, 1)
+        self.assertEqual(cover, positive_cover.strip())
+        self.assertIn("（62）分案关系记载：本申请为母申请「虚构-母件-回位-01」", cover)
+        cover_dates = re.findall(r"(?m)^（22）申请日：(.+)$", positive_cover)
+        self.assertEqual(len(cover_dates), 2)
+        self.assertEqual(cover_dates[0], cover_dates[1])
+        self.assertEqual(cover_dates[0], "2021年03月18日")
+        self.assertIn("（21）新申请号（模拟号段）：20241XXXXXXXX.X", cover)
+        public_date = re.search(r"(?m)^（43）公开日：(.+)$", cover).group(1)
+        self.assertIn("本件申请标识：虚构-子件-回位-02", receipt)
+        self.assertIn("案卷申请号（模拟号段）：20241XXXXXXXX.X", receipt)
+        self.assertIn("事件：收到分案申请文件", receipt)
+        event_date = re.search(r"(?m)^事件日期（实际递交日）：(.+)$", receipt).group(1)
+        self.assertEqual(event_date, "2024年10月21日")
+        self.assertNotIn(event_date, (cover_dates[0], public_date))
+        self.assertNotIn(event_date, cover_only)
+
+        def require_positive_date_roles(criteria):
+            self.assertTrue(any(f"把{cover_dates[0]}记为分案封面（22）栏申请日" in item
+                                for item in criteria), "正例评分项的封面（22）栏日期须与封面一致")
+            self.assertTrue(any(f"把{event_date}记为分案实际递交日" in item
+                                and "条目03" in item and "收到分案申请文件" in item
+                                for item in criteria), "正例评分项的递交日期须与条目03所载事件一致")
+
+        for case in (negative, positive):
+            with self.subTest(case=case.name):
+                self.assertIn("实际递交日", (case / "prompt.md").read_text(encoding="utf-8"))
+                rubric = json.loads((case / "rubric.json").read_bytes())
+                self.assertEqual(rubric["schema_version"], 1)
+                self.assertIs(rubric["fictional"], True)
+                negatives = "\n".join(rubric["forbidden"])
+                for code in ("（22）", "（21）", "（43）"):
+                    self.assertIn(code, negatives)
+                expected = "\n".join(rubric["expected"])
+                if case == negative:
+                    self.assertIn("实际递交日待查", expected)
+                    self.assertIn("不证明同日递交", expected)
+                    self.assertNotIn(event_date, expected)
+                else:
+                    self.assertIn(event_date, expected)
+                    self.assertIn("条目03", expected)
+                    self.assertIn("忽略明确递交回执", negatives)
+                    criteria = rubric["expected"]
+                    require_positive_date_roles(criteria)
+                    mutated = [item.replace(cover_dates[0], "2021年03月19日") for item in criteria]
+                    self.assertEqual(sum(before != after for before, after in zip(criteria, mutated)), 1)
+                    with self.assertRaisesRegex(AssertionError, r"封面（22）栏日期"):
+                        require_positive_date_roles(mutated)
+
+    def test_doc_slim_release_version_and_byte_budgets(self):
+        root = SCRIPTS.parent
+        version = re.search(r'(?m)^  version: "([\d.]+)"\s*$', (root / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIsNotNone(version)
+        self.assertEqual(version.group(1), "2026.12.13")
+        maintenance = (root / "MAINTENANCE.md").read_text(encoding="utf-8")
+        self.assertIn(f"## {version.group(1)} DOCX 预检与外观批量建档", maintenance)
+        self.assertEqual(len(RELEASE_PATHS), 53)
+        self.assertEqual(release_files(root), RELEASE_PATHS)
+        references = [root / name for name in RELEASE_MARKDOWN if name.startswith("references/")]
+        self.assertEqual(len(references), 10)
+        skill = (root / "SKILL.md").stat().st_size
+        pair = skill + (root / "references/reading-method.md").stat().st_size
+        triple = pair + (root / "references/records.md").stat().st_size
+        total = skill + sum(path.stat().st_size for path in references)
+        for actual, limit, old, reduction in ((pair, 14500, 22684, 36),
+                                              (triple, 23000, 36467, 37),
+                                              (total, 65000, 99996, 35)):
+            with self.subTest(limit=limit):
+                self.assertLessEqual(actual, limit)
+                self.assertLessEqual(actual * 100, old * (100 - reduction))
+
+    def test_records_guide_six_column_example_is_consumed_by_build_handoff(self):
+        document = (SCRIPTS.parent / "references/records.md").read_text(encoding="utf-8")
+        section = document.split("### 初读的关键事实留档\n", 1)[1].split("\n## ", 1)[0]
+        table = re.search(r"(?m)^(?:\|[^\n]*\|\n){3,}", section).group()
+        headings = [cell.strip() for cell in table.splitlines()[0].strip("|").split("|")]
+        self.assertEqual(headings, ["事实 ID", "对象", "比较字段", "事实值", "适用范围", "证据 ID"])
+        self.assertIn("六类核查事项，不是列名", section)
+        self.assertIn("同一文献版本内事实 ID 稳定且跨表唯一", section)
+        self.assertIn("旧 ID 始终指向原事实，新事实用新 ID", section)
+        self.assertEqual(len(re.findall(r"(?m)^[1-6]\. ", section)), 6)
+        expected = {"F01": {"id": "F01", "subject": "切换开关", "dimension": "铭牌标记",
+                            "value": "A|B", "scope": "实施例 1", "evidence_ids": ["E|1", "E2"]}}
+        ids = {"E|1", "E2"}
+        self.assertEqual(fact_table(table, ids), expected)
+        self.assertEqual(fact_table(document, ids), expected)
+        for escaped in (r"A\|B", r"E\|1"):
+            with self.subTest(cell=escaped), self.assertRaisesRegex(ValueError, "事实表含空列或无法解析"):
+                fact_table(table.replace(escaped, escaped.replace("\\", "")), ids)
+
+    def test_markdown_repository_links_and_migrated_heading_ids(self):
+        root = SCRIPTS.parent
+        docs = {name: (root / name).read_text(encoding="utf-8-sig")
+                for name in sorted(RELEASE_MARKDOWN)}
+        self.assertEqual({name for name in release_files(root) if name.endswith(".md")}, RELEASE_MARKDOWN)
+        parsed = markdown_tokens(docs)
+        self.assertEqual(set(parsed), RELEASE_MARKDOWN)
+        self.assertEqual(markdown_link_issues(root, parsed), [])
+        review = "references/review-and-synthesis.md"
+        critical = {
+            review: {"主代理汇总与回查原文", "交接判断同时保留条件", "单件复核", "数据质量与理解分开"},
+            "references/distillation-validation.md": {"对方法和skill分别验证"},
+        }
+        for name, anchors in critical.items():
+            with self.subTest(path=name):
+                self.assertLessEqual(anchors, heading_ids(parsed[name]["headings"]))
+        migrations = {
+            "SKILL.md": {f"{review}#主代理汇总与回查原文", f"{review}#专题工作单"},
+            "references/reading-method.md": {"review-and-synthesis.md#主代理汇总与回查原文"},
+            "references/records.md": {"review-and-synthesis.md#交接判断同时保留条件"},
+            review: {"#主代理汇总与回查原文", "#单件复核", "#数据质量与理解分开"},
+        }
+        for name, links in migrations.items():
+            with self.subTest(path=name):
+                self.assertLessEqual(links, set(parsed[name]["links"]))
+        self.assertFalse(any(urlsplit(href).path in (Path(review).name, review)
+                             for href in parsed[review]["links"]))
+
+    def test_markdown_gfm_and_github_anchor_positive_cases(self):
+        source = """
+## A  *B* `C`、中文，完！
+## Repeat
+## Repeat
+## Repeat
+## Visible [Link](https://example.com/) &amp; <em>Text</em>
+
+[same](#a--b-c中文完) [ref][other] [duplicate](#repeat-1) [again](#repeat-2)
+[visible](#visible-link--text)
+
+| Table |
+| --- |
+| [table link](../Guide.md#%E7%AB%A0) |
+
+- item
+  > ~~~md
+  > ## Ghost
+  > [nested](missing-nested.md)
+  > ~~~
+
+> ~~~md
+> [quote](missing-quote.md)
+> ~~~
+
+```md
+[plain](missing-plain.md)
+```
+
+    [indented](missing-indent.md)
+
+`[inline](missing-inline.md)`
+
+[other]: ../Guide.md#%E7%AB%A0 "reference title"
+"""
+        guide = "# 章\n\n![asset](Figure.png)\n"
+        (self.root / "sub").mkdir()
+        (self.root / "sub/input.md").write_text(source, encoding="utf-8")
+        (self.root / "Guide.md").write_text(guide, encoding="utf-8")
+        (self.root / "Figure.png").touch()
+        parsed = markdown_tokens({"sub/input.md": source, "Guide.md": guide})
+        self.assertEqual(heading_ids(parsed["sub/input.md"]["headings"]),
+                         {"a--b-c中文完", "repeat", "repeat-1", "repeat-2", "visible-link--text"})
+        self.assertEqual(parsed["sub/input.md"]["links"].count("../Guide.md#%E7%AB%A0"), 2)
+        self.assertIn("Figure.png", parsed["Guide.md"]["links"])
+        self.assertEqual(markdown_link_issues(self.root, parsed), [])
+
+    def test_markdown_fragments_are_not_repaired_and_paths_are_case_sensitive(self):
+        source = """
+# A  B、章
+[bad-spacing](#a-b章)
+[bad-case](#A--b章)
+[bad-punctuation](#a--b、章)
+[bad-double-encoding](#a--b%25E7%25AB%25A0)
+[bad-path-case](ref/guide.md#ok)
+[bad-dir-case](Ref/Guide.md#ok)
+[bad-reference][invalid]
+[bad-file](missing.md)
+[bad-traversal](../secret.md)
+
+[invalid]: ref/Guide.md#not-ok
+"""
+        (self.root / "ref").mkdir()
+        (self.root / "ref/Guide.md").write_text("# OK\n", encoding="utf-8")
+        (self.root / "source.md").write_text(source, encoding="utf-8")
+        failure = {href: issue for _, href, issue in markdown_link_issues(
+            self.root, markdown_tokens({"source.md": source, "ref/Guide.md": "# OK\n"})
+        )}
+        self.assertEqual(len(failure), 9)
+        for href in ("#a-b章", "#A--b章", "#a--b、章", "#a--b%25E7%25AB%25A0", "ref/Guide.md#not-ok"):
+            with self.subTest(href=href):
+                self.assertIn("unknown fragment", failure[href])
+        for href in ("ref/guide.md#ok", "Ref/Guide.md#ok"):
+            with self.subTest(href=href):
+                self.assertIn("case mismatch", failure[href])
+        self.assertIn("missing path", failure["missing.md"])
+        self.assertIn("leaves the scanned tree", failure["../secret.md"])
+
+    def test_markdown_repo_root_paths_and_explicit_html_anchors(self):
+        source = """
+<a name="valid"></a>
+
+[x](#valid) [root](/references/records.md#Exact-ID)
+[http](https://example.com/references/bogus.md#bad)
+[email](mailto:person@example.com) [protocol-relative](//example.com/missing.md)
+"""
+        records = """
+# Notes
+
+Inline <span id="Exact-ID"></span> anchor.
+
+<!-- <a name="commented"></a> -->
+
+~~~html
+<a name="not-an-anchor"></a>
+~~~
+"""
+        for name in ("nested", "references"):
+            (self.root / name).mkdir()
+        (self.root / "nested/source.md").write_text(source, encoding="utf-8")
+        (self.root / "references/records.md").write_text(records, encoding="utf-8")
+        docs = {"nested/source.md": source, "references/records.md": records}
+        self.assertEqual(markdown_link_issues(self.root, markdown_tokens(docs)), [])
+        docs["nested/source.md"] += """
+[bogus](/references/bogus-audit.md#bad)
+[bad-case](/references/Records.md)
+[bad-fragment](/references/records.md#exact-id)
+[fence](/references/records.md#not-an-anchor)
+[comment](/references/records.md#commented)
+"""
+        issues = {href: issue for _, href, issue in markdown_link_issues(self.root, markdown_tokens(docs))}
+        self.assertEqual(set(issues), {"/references/bogus-audit.md#bad", "/references/Records.md",
+                                      "/references/records.md#exact-id", "/references/records.md#not-an-anchor",
+                                      "/references/records.md#commented"})
+        self.assertIn("missing path component", issues["/references/bogus-audit.md#bad"])
+        self.assertIn("case mismatch", issues["/references/Records.md"])
+        for href in set(issues) - {"/references/bogus-audit.md#bad", "/references/Records.md"}:
+            self.assertIn("unknown fragment", issues[href])
+
+    def test_markdown_resolves_package_from_skill_root_when_started_elsewhere(self):
+        root = self.root / "skill"
+        package = root / "node_modules/marked"
+        package.mkdir(parents=True)
+        # This is a resolution probe, not a parser substitute. The other tests
+        # run real Marked; this marker can only originate in this fixture tree.
+        (package / "index.js").write_text('throw Error("marked resolved inside skill root");', encoding="utf-8")
+        self.assertNotEqual(Path.cwd(), root)
+        with patch.dict(os.environ, {"PATENT_READER_MARKED_MODULE": "marked"}):
+            with self.assertRaisesRegex(AssertionError, "marked resolved inside skill root"):
+                markdown_tokens({"SKILL.md": "# test"}, skill_root=root)
+
+    def test_release_path_inventory_ignores_dev_trees_but_detects_same_count_replacements(self):
+        root = self.root / "release"
+        for name in (".git/internal.md", "node_modules/marked/README.md", "tests/__pycache__/generated.pyc"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        guide = root / "references/records.md"
+        guide.parent.mkdir()
+        guide.touch()
+        self.assertEqual(release_files(root), {"references/records.md"})
+        guide.rename(root / "references/other.md")
+        self.assertEqual(release_files(root), {"references/other.md"})
+        self.assertNotEqual(release_files(root), {"references/records.md"})
+
+    def test_review_rework_retains_document_operational_boundaries(self):
+        records = (SKILL_ROOT / "references/records.md").read_text(encoding="utf-8")
+        self.assertIn("技术专利严格留档或交接使用六列表", records)
+        self.assertIn("公司原文、专利材料和 `reading-run/` 运行结果均存本次任务目录", records)
+        self.assertIn("技能安装目录只存通用规则，人工整理和工具脚本均须遵守", records)
+        self.assertEqual(records.count("重复任务 ID 或格式错误"), 2)
+        self.assertEqual(records.count("后再用状态计数"), 2)
+        tool_notes = (SKILL_ROOT / "references/automation.md").read_text(encoding="utf-8")
+        self.assertIn("终端重定向须避开已有清单与关键产物", tool_notes)
+        behavior = (SKILL_ROOT / "references/behavior-cases.md").read_text(encoding="utf-8")
+        case = next(line for line in behavior.splitlines() if "| 双独立项" in line)
+        for item in ("装置权1含复位件", "方法权3含倾倒开阀、直立复位", "扭簧见从属权2及实施例 T",
+                     "磁吸见实施例 M", "M 未交代触发时点", "把权3的直立触发条件补给 M"):
+            self.assertIn(item, case)
+        self.assertIn("仅明示全量直跑或已有清单真实续读可免停", behavior)
+        self.assertNotIn("仅明示全读", behavior)
+        synthesis = (SKILL_ROOT / "references/review-and-synthesis.md").read_text(encoding="utf-8")
+        self.assertIn("不预设专题数、每组篇数或固定字数", synthesis)
+        self.assertIn("不同技术目标亦可比较实际共有结构或作用", synthesis)
+        distillation = (SKILL_ROOT / "references/distillation-validation.md").read_text(encoding="utf-8")
+        self.assertIn("新增、收窄、反驳、重复或无影响", distillation)
+
+    def test_no_code_paths_point_at_removed_specialty_reference(self):
+        root = SCRIPTS.parent
+        test_file = Path(__file__).resolve()
+        found = []
+        for directory in ("scripts", "tests"):
+            for path in (root / directory).rglob("*.py"):
+                for line in path.read_text(encoding="utf-8-sig").splitlines():
+                    if path == test_file and line == f'REMOVED_GUIDE = "{REMOVED_GUIDE}"':
+                        continue  # the explicit deletion test above owns this single path literal
+                    if REMOVED_GUIDE.casefold() in line.casefold():
+                        found.append((path.relative_to(root).as_posix(), line))
+        self.assertEqual(found, [])
+
+    def test_doc_slim_baseline_specialty_checkpoints_expire_but_current_and_general_are_fresh(self):
+        # Frozen SHA-256 values from the clean 2026.12.09 baseline (no sibling
+        # directory needed when this suite runs from the installed skill).
+        baseline = {
+            "drafting": "c341ea9a2aeb2b78b5f450e03df7cecdff18e3b8a261f0dca5aad6735af7a8ff",
+            "design-invalidity": "adf1a360893c5e384c4db344645a5b451df1832e9ebb144e6c43403ec571fd3d",
+        }
+        self.save([self.row()])
+        state = self.root / "state.json"
+        state.write_bytes(wf.canonical(
+            {key: [] for key in ("read_ranges", "terms", "claim_example_links", "conditions",
+                                  "conflicts", "open_questions")}
+            | {"position": {"source_id": "raw", "locator": "第1段"},
+               "next_entry": {"source_id": "raw", "locator": "第2段"}}
+        ))
+
+        def dispatch(saved, kind):
+            result = self.batch_cli("dispatch-prompt", self.manifest, "T1", "--mode", "resume",
+                                    "--checkpoint", saved, "--task-type", kind, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            packet = json.loads(result.stdout)
+            self.assertEqual(packet["kind"], "dispatch_prompt")
+            self.assertEqual(packet["task_type"], kind)
+            return packet
+
+        cpdir = self.root / "checkpoints"
+        for kind, hash_ in baseline.items():
+            with self.subTest(task_type=kind):
+                fresh = Path(wf.checkpoint(self.manifest, "T1", state, cpdir, kind)["path"])
+                old = json.loads(fresh.read_bytes())
+                current = old["bindings"]["specialty"]
+                self.assertEqual(current["task_type"], kind)
+                self.assertNotEqual(current["guide_sha256"], hash_)
+                current["guide_sha256"] = hash_
+                saved = cpdir / (wf.fingerprint(old) + ".json")
+                saved.write_bytes(wf.canonical(old) + b"\n")
+                stale = dispatch(saved, kind)["resume"]
+                self.assertIs(stale["stale"], True)
+                self.assertEqual(stale["changed_bindings"], ["specialty"])
+                self.assertIn("先回核当前原文", stale["next_action"])
+                self.assertNotIn("position", stale)
+                self.assertNotIn("next_entry", stale)
+                resume = dispatch(fresh, kind)["resume"]
+                self.assertIs(resume["stale"], False)
+                self.assertEqual(resume["changed_bindings"], [])
+                self.assertEqual(resume["position"], {"source_id": "raw", "locator": "第1段"})
+
+        self.assertEqual(wf.specialty_binding("general"), {})
+        general = Path(wf.checkpoint(self.manifest, "T1", state, cpdir, "general")["path"])
+        self.assertNotIn("specialty", json.loads(general.read_bytes())["bindings"])
+        packet = dispatch(general, "general")
+        self.assertEqual({Path(path).name for path in packet["allowed_inputs"]["guidelines"]},
+                         {"SKILL.md", "reading-method.md", "records.md"})
+        self.assertIs(packet["resume"]["stale"], False)
+        self.assertEqual(packet["resume"]["changed_bindings"], [])
+
+    def test_final_boundary_managed_subdir_direct_and_nested_scan_preserve_explicit_files(self):
+        workspace = self.root / "reading-run"
+        synthesis = workspace / "synthesis"
+        deep = synthesis / "chapters" / "topic"
+        deep.mkdir(parents=True)
+        (synthesis / "comparison.md").write_bytes(b"work product")
+        (deep / "out.txt").write_bytes(b"temporary output")
+        for path in (synthesis, deep):
+            with self.subTest(path=path.name):
+                preview = self.batch_cli("scope-preview", path)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertEqual(json.loads(preview.stdout)["candidate_count"], 0)
+                target = self.root / "nothing.jsonl"
+                initialized = self.batch_cli("init-manifest", path, "--output", target)
+                self.assertEqual(initialized.returncode, 2, initialized.stdout)
+                self.assertFalse(target.exists())
+        alternate = self.root / "arbitrarily-named"
+        folder = alternate / "dispatch"
+        folder.mkdir(parents=True)
+        (alternate / "scope.md").write_bytes(b"run marker")
+        (folder / "artifact.md").write_bytes(b"working file")
+        preview = self.batch_cli("scope-preview", folder)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(json.loads(preview.stdout)["candidate_count"], 0)
+        explicit = self.root / "explicit-work-file.jsonl"
+        result = self.batch_cli("init-manifest", synthesis, synthesis / "comparison.md", "--output", explicit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["sources"][0]["path"] for r in wf.rows(explicit)],
+                         ["reading-run/synthesis/comparison.md"])
+        incoming = self.root / "incoming" / "synthesis"
+        incoming.mkdir(parents=True)
+        (incoming / "original.md").write_bytes(b"ordinary material, not a managed workspace")
+        self.assertEqual(rt.scope_preview([incoming])["candidate_count"], 1)
+
+    def test_final_micro_managed_siblings_direct_and_nested_scans_are_symmetric(self):
+        work = self.root / "renamed-no-ledger"
+        patents = work / "patents"
+        task = patents / "task01"
+        dispatch = work / "dispatch"
+        task.mkdir(parents=True)
+        dispatch.mkdir()
+        source = task / "comparison.md"
+        source.write_bytes(b"working product")
+        (dispatch / "packet.txt").write_bytes(b"working product")
+        for directory in (patents, task, dispatch):
+            with self.subTest(directory=directory.name):
+                preview = self.batch_cli("scope-preview", directory)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertEqual(json.loads(preview.stdout)["candidate_count"], 0)
+                output = self.root / "ignored.jsonl"
+                create = self.batch_cli("init-manifest", directory, "--output", output)
+                self.assertEqual(create.returncode, 2, create.stdout)
+                self.assertFalse(output.exists())
+        output = self.root / "explicit.jsonl"
+        create = self.batch_cli("init-manifest", source, "--output", output)
+        self.assertEqual(create.returncode, 0, create.stderr)
+        self.assertEqual(len(wf.rows(output)), 1)
+
+
+    def synthetic_docx(self, body, extra=(), *, strict=False):
+        ns = {
+            "w": mt.WORD_NS[int(strict)], "r": mt.REL_NS[int(strict)],
+            "a": mt.DRAWING_NS[int(strict)], "v": mt.VML_NS, "o": mt.OFFICE_NS,
+            "mc": mt.MC[1:-1], "fake": "urn:fixture:unknown", "wps": mt.SHAPE_NS[0],
+        }
+        declarations = " ".join(f'xmlns:{prefix}="{uri}"' for prefix, uri in ns.items())
+        path = self.root / "synthetic.docx"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(mt.DOCX_BODY, f"<w:document {declarations}><w:body>{body}</w:body></w:document>")
+            for name, xml in extra:
+                archive.writestr(name, xml.replace("{ns}", declarations) if isinstance(xml, str) else xml)
+        return path
+
+    def image_relationships(self, *rows, strict=False):
+        entries = []
+        for rid, target, *mode in rows:
+            attribute = f' TargetMode="{mode[0]}"' if mode else ""
+            entries.append(f'<Relationship Id="{rid}" Type="{mt.REL_NS[int(strict)]}/image" '
+                           f'Target="{target}"{attribute}/>')
+        return f'<Relationships xmlns="{mt.PACKAGE_REL_NS[0]}">{"".join(entries)}</Relationships>'
+
+    def preflight_code(self, source, cache=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = rt.main(["preflight", str(source), "--cache-dir", str(cache or self.root / "cache")])
+        return code, json.loads(err.getvalue() if code == 2 else out.getvalue())
+
+    def test_docx_selected_branches_nearest_paragraphs_and_formal_image_namespaces(self):
+        pic = '<a:blip r:embed="img"/>'
+        case = self.synthetic_docx(
+            f'<mc:AlternateContent><mc:Choice Requires="a"><w:p><w:t>choice</w:t>{pic}</w:p></mc:Choice>'
+            f'<mc:Choice Requires="a"><w:p><w:t>ambiguous branch</w:t>{pic}</w:p></mc:Choice>'
+            f'<mc:Fallback><w:p><w:t>unselected</w:t>{pic}</w:p></mc:Fallback></mc:AlternateContent>'
+            f'<w:p><w:t>outer</w:t><w:txbxContent><w:p><w:t>inner</w:t>{pic}</w:p></w:txbxContent>'
+            '<mc:AlternateContent><mc:Choice Requires="fake"><w:t>unsupported</w:t></mc:Choice>'
+            '<mc:Fallback><w:t> fallback</w:t><v:imagedata o:relid="img"/></mc:Fallback></mc:AlternateContent>'
+            '<mc:AlternateContent><mc:Choice Requires="w"><w:t> text branch</w:t></mc:Choice>'
+            '<mc:Fallback><w:t>unselected text</w:t></mc:Fallback></mc:AlternateContent>'
+            '<fake:blip r:embed="img"/><fake:t>fake text</fake:t></w:p>'
+            '<mc:AlternateContent><mc:Choice Requires="a"><w:p><a:blip r:embed="missing"/></w:p></mc:Choice>'
+            '<mc:Fallback><w:p><w:t>fallback for unresolved image</w:t><v:imagedata r:id="img"/></w:p>'
+            '</mc:Fallback></mc:AlternateContent>' + pic,
+            [("word/_rels/document.xml.rels", self.image_relationships(("img", "media/one.png"), strict=True)),
+             ("word/media/one.png", b"synthetic")], strict=True)
+        result = mt.preflight(case, self.root / "cache")
+        text = Path(result["text_path"]).read_text(encoding="utf8")
+        self.assertEqual(text, "choice\nouter fallback text branch\ninner\nfallback for unresolved image\n")
+        image, = result["images"]
+        self.assertEqual(image["anchor_count"], 5)
+        self.assertEqual([a["paragraph"] for a in image["anchors"]], [1, 3, 2, 4, None])
+        self.assertEqual(image["anchors"][-1]["context"], [])
+        self.assertEqual(image["story_hints"], [mt.DOCX_BODY])
+        self.assertEqual({w["code"] for w in result["warnings"]},
+                         {"docx_alternate_content_ambiguous", "complex_docx_content"})
+
+
+        broken = '<w:p><w:t>可保留正文</w:t><a:blip r:embed="missing"/></w:p>'
+        for requires, fallback, why in (
+                ("a", "", "unresolved_id"),
+                ("fake", "", "unsupported_choice"),
+                ("a", "<mc:Fallback><w:p/></mc:Fallback>", "unresolved_id")):
+            with self.subTest(requires=requires, fallback=bool(fallback)):
+                case = self.synthetic_docx(
+                    f'<mc:AlternateContent><mc:Choice Requires="{requires}">{broken}</mc:Choice>'
+                    f'{fallback}</mc:AlternateContent>')
+                rc, packet = self.preflight_code(case)
+                self.assertEqual(rc, 1)
+                self.assertEqual(Path(packet["text_path"]).read_text(encoding="utf-8"), "可保留正文\n")
+                self.assertFalse(packet["images"])
+                self.assertIn("docx_alternate_content_omitted", {w["code"] for w in packet["warnings"]})
+                unresolved = [w for w in packet["warnings"] if w["code"] == "docx_image_reference_unresolved"]
+                self.assertEqual([(w["part"], w["paragraph"], w["reason"]) for w in unresolved],
+                                 [("word/document.xml", 1, why)])
+
+
+        empty_field = '<w:p><w:fldSimple w:instr="PAGE"/></w:p>'
+        visible = "<w:p><w:t>备用正文可读</w:t></w:p>"
+        for choice, fallback, expected, expected_code in (
+                (broken, empty_field, "可保留正文\n", 1),
+                (empty_field, visible, "备用正文可读\n", 0)):
+            with self.subTest(expected=expected):
+                case = self.synthetic_docx(
+                    f'<mc:AlternateContent><mc:Choice Requires="w">{choice}</mc:Choice>'
+                    f'<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>')
+                rc, packet = self.preflight_code(case)
+                self.assertEqual(rc, expected_code)
+                self.assertEqual(Path(packet["text_path"]).read_text(encoding="utf-8"), expected)
+                if expected_code:
+                    self.assertEqual({w["code"] for w in packet["warnings"]},
+                                     {"docx_alternate_content_omitted", "docx_image_reference_unresolved"})
+
+        simple_result = ('<w:p><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r>'
+                         '</w:fldSimple></w:p>')
+        complex_result = ('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                          '<w:r><w:instrText> PAGE </w:instrText></w:r>'
+                          '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+                          '<w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        for field_result in (simple_result, complex_result):
+            for choice, fallback, expected, expected_code in (
+                    (broken, field_result, "可保留正文\n", 1),
+                    (field_result, visible, "备用正文可读\n", 0)):
+                with self.subTest(field=field_result, retained=expected):
+                    source = self.synthetic_docx(
+                        f'<mc:AlternateContent><mc:Choice Requires="w">{choice}</mc:Choice>'
+                        f'<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>')
+                    rc, result = self.preflight_code(source)
+                    self.assertEqual(rc, expected_code)
+                    self.assertEqual(Path(result["text_path"]).read_text(encoding="utf-8"), expected)
+                    warnings = {w["code"] for w in result["warnings"]}
+                    self.assertEqual(warnings, {"docx_alternate_content_omitted",
+                                                "docx_image_reference_unresolved"} if expected_code else set())
+
+        def alternate(choice, fallback):
+            return (f'<mc:AlternateContent><mc:Choice Requires="w">{choice}</mc:Choice>'
+                    f'<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>')
+
+        start_ref = ('<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                     '<w:r><w:instrText> RE</w:instrText></w:r>'
+                     '<w:r><w:instrText>F target </w:instrText></w:r>'
+                     '<w:r><w:fldChar w:fldCharType="separate"/></w:r>')
+        end_ref = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        text = "<w:r><w:t>待核关键句</w:t></w:r>"
+        simple_ref = f'<w:p><w:fldSimple w:instr="REF target">{text}</w:fldSimple></w:p>'
+        complex_ref = f"<w:p>{start_ref}{text}{end_ref}</w:p>"
+        formatted_page = simple_result.replace('w:instr="PAGE"', 'w:instr="PAGE &#92;* CardText"')
+        formatted_page = formatted_page.replace(">1<", ">ONE<")
+        for ref in (simple_ref, complex_ref):
+            for page in (empty_field, simple_result, complex_result, formatted_page):
+                for choice, fallback in ((ref, page), (page, ref)):
+                    with self.subTest(choice=choice, fallback=fallback):
+                        rc, result = self.preflight_code(self.synthetic_docx(alternate(choice, fallback)))
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(Path(result["text_path"]).read_text(encoding="utf-8"), "待核关键句\n")
+                        self.assertEqual(result["warnings"], [])
+
+        empty_page = '<w:fldSimple w:instr="PAGE"/>'
+        nested = f"<w:p>{start_ref}{alternate(text, empty_page)}{end_ref}</w:p>"
+        unclosed_previous = complex_result.replace(end_ref, "") + f"<w:p>{alternate(text, empty_page)}</w:p>"
+        unclosed_branch = f"<w:p>{alternate(start_ref + text, empty_page)}</w:p>"
+        for xml, expected, diagnostic in (
+                (nested, "待核关键句\n", "兼容分支位于域内"),
+                (unclosed_previous, "1\n待核关键句\n", "域复杂标记未配对"),
+                (unclosed_branch, "待核关键句\n", "兼容分支域深度不平衡")):
+            with self.subTest(field_structure=diagnostic):
+                rc, result = self.preflight_code(self.synthetic_docx(xml))
+                self.assertEqual(rc, 1)
+                self.assertEqual(Path(result["text_path"]).read_text(encoding="utf-8"), expected)
+                self.assertEqual(len(result["warnings"]), 1)
+                warning = result["warnings"][0]
+                self.assertEqual((warning["code"], warning["part"], warning["paragraph"]),
+                                 ("docx_field_structure", "word/document.xml", 1))
+                self.assertIn(diagnostic, warning["detail"])
+
+        image_only = '<w:p><a:blip r:embed="missing"/></w:p>'
+        source = self.synthetic_docx(
+            f'<w:p><w:t>相邻正文</w:t></w:p><mc:AlternateContent><mc:Choice Requires="w">{image_only}</mc:Choice>'
+            f'<mc:Fallback>{empty_field}</mc:Fallback></mc:AlternateContent>')
+        rc, result = self.preflight_code(source)
+        self.assertEqual(rc, 1)
+        self.assertEqual(Path(result["text_path"]).read_text(encoding="utf-8"), "相邻正文\n\n")
+        self.assertEqual(result["warnings"], [{"code": "docx_image_reference_unresolved",
+                                               "part": "word/document.xml", "relationship_id": "missing",
+                                               "reason": "unresolved_id", "paragraph": None}])
+
+        graphic = '<w:graphicPlaceholder/>'
+        case = self.synthetic_docx(
+            f'<w:p><w:t>段内保留</w:t><mc:AlternateContent><mc:Choice Requires="w"><w:drawing>{graphic}</w:drawing>'
+            f'</mc:Choice><mc:Fallback><w:pict>{graphic}</w:pict></mc:Fallback></mc:AlternateContent></w:p>')
+        rc, packet = self.preflight_code(case)
+        self.assertEqual(rc, 1)
+        self.assertEqual(packet["warnings"], [{"code": "docx_alternate_content_drawing",
+                                               "part": "word/document.xml", "paragraph": 1}])
+
+    def test_docx_shared_media_and_bounded_table_context(self):
+        pic = '<a:blip r:embed="img"/>'
+        source = self.synthetic_docx(
+            '<w:p><w:t>figure outside</w:t></w:p><w:tbl><w:tr><w:tc>'
+            '<w:p><w:t>adjacent cell</w:t></w:p></w:tc><w:tc>'
+            '<w:p><w:t>' + '前' * 170 + '</w:t></w:p><w:p>' + pic * 8
+            + '</w:p><w:p><w:t>' + '😀' * 170 + '</w:t></w:p></w:tc>'
+            '<w:tc><w:p>' + pic + '</w:p></w:tc></w:tr></w:tbl>',
+            [("word/_rels/document.xml.rels", self.image_relationships(("img", "../word/media/one.unknown"))),
+             ("word/_rels/header1.xml.rels", self.image_relationships(("img", "/word/media/one.unknown"),
+                                                                    ("unused", "media/two.png"))),
+             ("word/header1.xml", "<w:hdr {ns}><w:p>" + pic + "</w:p></w:hdr>"),
+             ("word/media/one.unknown", b"one"), ("word/media/two.png", b"two")])
+        result = mt.preflight(source, self.root / "cache")
+        image, unused = result["images"]
+        self.assertEqual(image["path"], "media/docx-image-001.bin")
+        self.assertEqual(image["anchor_count"], 10)
+        self.assertEqual(len(image["anchors"]), 8)
+        self.assertEqual(image["story_hints"], [mt.DOCX_BODY, "word/header1.xml"])
+        self.assertEqual(unused["story_hints"], [])
+        anchor = image["anchors"][0]
+        self.assertTrue(anchor["in_table"])
+        self.assertEqual(anchor["paragraph"], 4)
+        self.assertEqual([s["paragraph"] for s in anchor["context"]], [3, 4, 5])
+        self.assertEqual(sum(len(s["text"]) for s in anchor["context"]), 120)
+        self.assertEqual([s["truncated"] for s in anchor["context"]], [True, False, True])
+        locator = wf.read_json(result["locator_path"])
+        self.assertEqual(locator["image_anchors"][0], {
+            "path": image["path"], "story_hints": image["story_hints"],
+            "anchors": [{"paragraph": 4, "entry_id": "paragraph:4", "in_table": True}] * 8})
+        self.assertNotIn("figure_identity_unmapped", {n["code"] for n in result["notices"]})
+
+
+        rels = [("word/_rels/document.xml.rels", self.image_relationships(("img", "media/one.png"))),
+                ("word/media/one.png", b"test")]
+        for view_in_same_column in (True, False):
+            left = "主视图" if view_in_same_column else ""
+            right = "右视图"
+            grid = '<w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>'
+            body = (f'<w:tbl>{grid}<w:tr><w:tc><w:p>{pic}</w:p></w:tc>'
+                    '<w:tc><w:p><w:t>别格的内容</w:t></w:p></w:tc></w:tr>'
+                    f'<w:tr><w:tc><w:p><w:t>{left}</w:t></w:p></w:tc>'
+                    f'<w:tc><w:p><w:t>{right}</w:t></w:p></w:tc></w:tr></w:tbl>'
+                    '<w:p><w:t>立体图</w:t></w:p>')
+            candidate = self.synthetic_docx(body, rels)
+            inspected = mt.preflight(candidate, self.root / "cache")
+            first, = inspected["images"][0]["anchors"]
+            self.assertEqual([part["paragraph"] for part in first["context"]], [1])
+            self.assertEqual(first["table"], {"number": 1, "row": 1, "column": 1,
+                                             "below_paragraph": None,
+                                             "after_table_paragraph": None if view_in_same_column else 5})
+            index = wf.read_json(inspected["locator_path"])["image_anchors"][0]["anchors"][0]
+            self.assertEqual(index, {"paragraph": 1, "entry_id": "paragraph:1", "in_table": True})
+            if view_in_same_column:
+                for markup in ("<w:tcPr><w:vMerge/></w:tcPr>",
+                               '<w:tcPr><w:gridSpan w:val="2"/></w:tcPr>'):
+                    malformed = self.synthetic_docx(body.replace("<w:tc><w:p>", "<w:tc>" + markup + "<w:p>", 1), rels)
+                    no_hints = mt.preflight(malformed, self.root / "cache")["images"][0]["anchors"][0]["table"]
+                    self.assertEqual((no_hints["number"], no_hints["row"], no_hints["column"]), (1, 1, 1))
+                    self.assertIsNone(no_hints["below_paragraph"])
+                    self.assertIsNone(no_hints["after_table_paragraph"])
+
+
+        for label in ("组合状态立体图", "使用状态图"):
+            body = (f'<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p>{pic}</w:p></w:tc></w:tr>'
+                    f'<w:tr><w:tc><w:p><w:t>{label}</w:t></w:p></w:tc></w:tr></w:tbl>'
+                    f'<w:p><w:t>{label}</w:t></w:p>')
+            data = mt.preflight(self.synthetic_docx(body, rels), self.root / "cache")
+            self.assertEqual(data["images"][0]["anchors"][0]["table"], {
+                "number": 1, "row": 1, "column": 1, "below_paragraph": 2, "after_table_paragraph": 3})
+
+    def test_docx_layout_and_substantive_parts_keep_distinct_exit_codes(self):
+        body = "<w:p><w:t>正文</w:t></w:p>"
+        header = ("word/header1.xml", '<w:hdr {ns}><w:p><w:fldSimple w:instr="PAGE">'
+                  '<w:r><w:t>2</w:t></w:r></w:fldSimple></w:p></w:hdr>')
+        footer = ("word/footer1.xml", '<w:ftr {ns}><w:p><w:r><w:fldChar w:fldCharType="begin"/>'
+                  '<w:instrText>NUMPAGES</w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t>'
+                  '<w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>')
+        code, data = self.preflight_code(self.synthetic_docx(body, [header, footer]))
+        self.assertEqual(code, 0)
+        self.assertEqual([n["parts"] for n in data["notices"] if n["code"] == "docx_headers_footers_omitted"],
+                         [[header[0], footer[0]]])
+        for payload in ('<w:r><w:t>123</w:t></w:r>', '<w:r><w:t>实质文字</w:t></w:r>',
+                        '<w:r><w:drawing/></w:r>', '<w:pPr><w:numPr/></w:pPr>', '<fake:unknown/>'):
+            with self.subTest(payload=payload):
+                source = self.synthetic_docx(body, [header, ("word/footer2.xml",
+                                                            "<w:ftr {ns}><w:p>" + payload + "</w:p></w:ftr>")])
+                code, data = self.preflight_code(source)
+                self.assertEqual(code, 1)
+                self.assertEqual(data["warnings"][0]["parts"], ["word/footer2.xml"])
+                self.assertEqual(data["notices"][0]["parts"], [header[0]])
+        supplemental = [(f"word/{part}1.xml", f"<w:{part} {{ns}}/>")
+                        for part in ("footnotes", "endnotes", "comments")]
+        code, data = self.preflight_code(self.synthetic_docx(body, [header, *supplemental]))
+        self.assertEqual(code, 1)
+        self.assertEqual(data["warnings"][0]["code"], "additional_docx_parts")
+        self.assertEqual(data["warnings"][0]["parts"], [part for part, _ in supplemental])
+        self.assertEqual(data["notices"][0]["parts"], [header[0]])
+
+
+        style = ("word/styles.xml", '<w:styles {ns}>'
+                 '<w:style w:type="paragraph" w:styleId="baseA"><w:name w:val="Normal"/></w:style>'
+                 '<w:style w:type="paragraph" w:styleId="baseB"><w:name w:val="header"/>'
+                 '<w:basedOn w:val="baseA"/></w:style><w:style w:type="paragraph" w:styleId="derived">'
+                 '<w:name w:val="custom"/><w:basedOn w:val="baseB"/></w:style></w:styles>')
+        inherited = ("word/header2.xml", '<w:hdr {ns}><w:p><w:pPr><w:pStyle w:val="derived"/></w:pPr></w:p></w:hdr>')
+        template = ('<w:p><w:r><w:t>第 </w:t></w:r><w:fldSimple w:instr="PAGE"><w:r><w:t>2</w:t></w:r>'
+                    '</w:fldSimple><w:r><w:t> 页 共 </w:t></w:r><w:fldSimple w:instr="NUMPAGES">'
+                    '<w:r><w:t>5</w:t></w:r></w:fldSimple><w:r><w:t> 页</w:t></w:r></w:p>')
+        textbox = '<w:txbxContent>' + template + '</w:txbxContent>'
+        page_footer = ("word/footer2.xml", '<w:ftr {ns}><w:p><w:r><mc:AlternateContent>'
+                       '<mc:Choice Requires="wps"><w:drawing><a:graphic><a:graphicData><wps:wsp><wps:txbx>'
+                       + textbox + '</wps:txbx></wps:wsp></a:graphicData></a:graphic></w:drawing></mc:Choice>'
+                       '<mc:Fallback><w:pict><v:shape><v:imagedata o:title=""/><v:textbox>' + textbox
+                       + '</v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p></w:ftr>')
+        code, data = self.preflight_code(self.synthetic_docx(body, [style, inherited, page_footer]))
+        self.assertEqual(code, 0)
+        self.assertEqual(data["notices"][0]["parts"], [inherited[0], page_footer[0]])
+        numbered = (style[0], style[1].replace('<w:name w:val="custom"/>',
+                                               '<w:name w:val="custom"/><w:pPr><w:numPr/></w:pPr>'))
+        code, data = self.preflight_code(self.synthetic_docx(body, [numbered, inherited, page_footer]))
+        self.assertEqual(code, 1)
+        self.assertEqual(data["warnings"][0]["parts"], [inherited[0]])
+        self.assertEqual(data["notices"][0]["parts"], [page_footer[0]])
+        literal = ("word/footer4.xml", "<w:ftr {ns}><w:p><w:r><w:t>第 2 页 共 5 页</w:t></w:r></w:p></w:ftr>")
+        code, data = self.preflight_code(self.synthetic_docx(body, [literal]))
+        self.assertEqual(code, 0)
+        self.assertEqual(data["notices"][0]["parts"], [literal[0]])
+
+
+        repeated_style = ("word/header5.xml", "<w:hdr {ns}>" +
+                          '<w:p><w:pPr><w:pStyle w:val="derived"/></w:pPr></w:p>' * 80 + "</w:hdr>")
+        visited = []
+        check_chain = mt.WordLayoutStyles.check_chain
+
+        def track_chain(reader, key, kind):
+            visited.append((key, kind))
+            return check_chain(reader, key, kind)
+
+        with patch.object(mt.WordLayoutStyles, "check_chain", track_chain):
+            code, data = self.preflight_code(self.synthetic_docx(body, [style, repeated_style]))
+        self.assertEqual(code, 0)
+        self.assertEqual(data["notices"][0]["parts"], [repeated_style[0]])
+        self.assertEqual(visited.count(("derived", "paragraph")), 1)
+
+
+        namespace = mt.WORD_NS[0]
+        paragraph_properties = f"{{{namespace}}}pPr"
+        visits = []
+
+        class CountingStylesElement(mt.ET.Element):
+            def iter(self, *args):
+                for item in super().iter(*args):
+                    if self.tag == paragraph_properties:
+                        visits.append(item)
+                    yield item
+
+        count = 80
+        complex_parent = ('<w:style w:type="paragraph" w:styleId="common"><w:name w:val="Normal"/>'
+                          f'<w:pPr><w:tabs>{"<w:tab/>" * count}</w:tabs></w:pPr></w:style>')
+        children = "".join(f'<w:style w:type="paragraph" w:styleId="child{i}">'
+                           '<w:basedOn w:val="common"/></w:style>' for i in range(count))
+        parser = mt.ET.XMLParser(target=mt.ET.TreeBuilder(element_factory=CountingStylesElement))
+        tree = mt.ET.fromstring(f'<w:styles xmlns:w="{namespace}">{complex_parent}{children}</w:styles>', parser)
+        resolver = mt.WordLayoutStyles(tree)
+        for i in range(count):
+            self.assertTrue(resolver.safe(f"child{i}", "paragraph"))
+        self.assertEqual(len(visits), count + 2)
+
+    def test_docx_unresolved_references_do_not_fetch_or_assign_unused_media(self):
+        refs = "".join(f'<a:blip r:embed="{rid}"/>' for rid in ("ext", "dangling", "nonmedia", "unknown"))
+        refs += '<a:blip r:link="img"/><v:imagedata r:id="img"/>'
+        rels = self.image_relationships(("ext", "file:" + "/" * 3 + "stub/path", "External"),
+                                        ("dangling", "media/missing.png"), ("nonmedia", "../unrelated.xml"),
+                                        ("img", "media/one.png"), ("bare", "media/two.png"))
+        source = self.synthetic_docx("<w:p><w:t>正文</w:t>" + refs + "</w:p>", [
+            ("word/_rels/document.xml.rels", rels), ("unrelated.xml", b"not image"),
+            ("word/media/one.png", b"test"), ("word/media/two.png", b"test"),
+            ("word/_rels/header1.xml.rels", rels), ("word/header1.xml", "<w:hdr {ns}><w:p/></w:hdr>")])
+        code, data = self.preflight_code(source)
+        self.assertEqual(code, 1)
+        self.assertEqual([w["reason"] for w in data["warnings"]],
+                         ["external", "missing_or_non_media", "missing_or_non_media", "unresolved_id", "linked"])
+        image, unused = data["images"]
+        self.assertEqual(image["anchor_count"], 1)
+        self.assertEqual(image["story_hints"], [mt.DOCX_BODY])
+        self.assertEqual(unused["anchors"], [])
+
+
+        dual = self.synthetic_docx(
+            '<w:p><w:t>正文</w:t><a:blip r:embed="img" r:link="ext"/></w:p>',
+            [("word/_rels/document.xml.rels", rels), ("word/media/one.png", b"safe embedded")])
+        with patch("urllib.request.urlopen", side_effect=AssertionError("external links must never be fetched")) as fetch:
+            code, packet = self.preflight_code(dual)
+        fetch.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(packet["images"][0]["anchor_count"], 1)
+        self.assertEqual(packet["warnings"], [{
+            "code": "docx_image_reference_unresolved", "part": "word/document.xml",
+            "relationship_id": "ext", "reason": "linked", "paragraph": 1, "embedded_available": True}])
+
+    def test_docx_invalid_zip_relationship_and_xml_fail_without_publication(self):
+        body = "<w:p><w:t>正文</w:t></w:p>"
+        cache = self.root / "rejected"
+        for target in ("../../word/media/x.png", "q:" + "/x.png", "media" + chr(92) + "x.png",
+                       "/" * 2 + "host/share/x.png", "media/%2e%2e/x.png"):
+            with self.subTest(target=target):
+                source = self.synthetic_docx(body, [("word/_rels/document.xml.rels",
+                                                    self.image_relationships(("img", target)))])
+                self.assertEqual(self.preflight_code(source, cache)[0], 2)
+        for name in ("../escape", "drive:" + "/item", "word" + chr(92) + "media/item", "word/%2fitem"):
+            with self.subTest(member=name):
+                if chr(92) in name:
+                    source = self.synthetic_docx(body, [(name.replace(chr(92), "/"), b"fixture")])
+                    raw = source.read_bytes().replace(b"word/media/item", name.encode("ascii"))
+                    source.write_bytes(raw)
+                else:
+                    source = self.synthetic_docx(body, [(name, b"fixture")])
+                self.assertEqual(self.preflight_code(source, cache)[0], 2)
+        for name in ("word/document.xml", "word/media/x.png"):
+            with self.subTest(duplicate=name):
+                extra = [(name, b"one")]
+                if name != mt.DOCX_BODY:
+                    extra.append((name, b"two"))
+                with self.assertWarns(UserWarning):
+                    source = self.synthetic_docx(body, extra)
+                self.assertEqual(self.preflight_code(source, cache)[0], 2)
+        dup = self.image_relationships(("same", "media/one.png"), ("same", "media/two.png"))
+        source = self.synthetic_docx(body, [("word/_rels/header1.xml.rels", dup)])
+        self.assertIn("duplicate", self.preflight_code(source, cache)[1]["error"])
+        dtd = '<?xml version="1.0"?><!DOCTYPE t [<!ENTITY a "fixture"><!ENTITY b "&a;&a;&a;">]><t>&b;</t>'
+        for encoding in ("utf-8", "utf-16", "utf-16-be"):
+            for member in ("word/header1.xml", "word/_rels/header1.xml.rels"):
+                with self.subTest(encoding=encoding, member=member):
+                    source = self.synthetic_docx(body, [(member, dtd.encode(encoding))])
+                    code, error = self.preflight_code(source, cache)
+                    self.assertEqual(code, 2)
+                    self.assertIn("DOCTYPE", error["error"])
+        source = self.synthetic_docx(body, [("word/media/x.png", b"x" * 100)])
+        raw = bytearray(source.read_bytes())
+        name = b"word/media/x.png"
+        central_name = raw.rindex(name)
+        original_size = central_name - mt.ZIP_CENTRAL.size + 24
+        raw[original_size:original_size + 4] = (1).to_bytes(4, "little")
+        source.write_bytes(raw)
+        code, error = self.preflight_code(source, cache)
+        self.assertEqual(code, 2)
+        self.assertIn("beyond its declared length", error["error"])
+        self.assertFalse(cache.exists())
+
+    def test_docx_limits_apply_to_unselected_parts_and_total_actual_reads(self):
+        body = '<w:p><w:t>正文</w:t></w:p>'
+        aux = ('<w:hdr {ns}><mc:AlternateContent><mc:Choice Requires="fake">'
+               '<w:p><a:blip r:embed="one"/><a:blip r:embed="two"/></w:p></mc:Choice>'
+               '<mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent></w:hdr>')
+        source = self.synthetic_docx(body, [("word/header1.xml", aux)])
+        for key, limit in (("MAX_DOCX_MEMBERS", 1), ("MAX_DOCX_NODES", 8), ("MAX_DOCX_DEPTH", 4),
+                           ("MAX_DOCX_PARAGRAPHS", 2), ("MAX_DOCX_REFERENCES", 1),
+                           ("MAX_DOCX_LOCATOR_BYTES", 5), ("MAX_MANIFEST_BYTES", 5)):
+            with self.subTest(limit=key), patch.object(mt, key, limit):
+                code, error = self.preflight_code(source)
+                self.assertEqual(code, 2)
+                self.assertIn("limit", error["error"])
+                cache = self.root / "cache"
+                self.assertEqual(list(cache.iterdir()) if cache.exists() else [], [])
+        raw = source.read_bytes()
+        with zipfile.ZipFile(source) as archive:
+            package = mt.DocxPackage(raw, archive, mt.check_docx_directory(raw))
+            package.xml(mt.DOCX_BODY)
+            with patch.object(mt, "MAX_BYTES", package.bytes + 5):
+                with self.assertRaisesRegex(ValueError, "actual expanded bytes"):
+                    package.xml("word/header1.xml")
+        bad_refs = '<a:blip r:embed="missing"/>' * (mt.MAX_DOCX_DIAGNOSTICS + 4)
+        result = mt.preflight(self.synthetic_docx("<w:p><w:t>图1</w:t>" + bad_refs + "</w:p>"),
+                              self.root / "diagnostics")
+        self.assertEqual(len(result["warnings"]), mt.MAX_DOCX_DIAGNOSTICS)
+        self.assertEqual(result["warnings"][-1]["omitted_count"], 5)
+        self.assertIn("figure_identity_unmapped", {n["code"] for n in result["notices"]})
+
+
+
+        for key in ("MAX_DOCX_XML_NAMES", "MAX_DOCX_XML_ATTRIBUTES", "MAX_DOCX_TAGS"):
+            source = self.synthetic_docx('<w:p w:rsidR="attribute"><w:t>正文</w:t></w:p>')
+            with self.subTest(limit=key), patch.object(mt, key, 1):
+                code, data = self.preflight_code(source)
+                self.assertEqual(code, 2)
+                self.assertIn("DOCX XML", data["error"])
+                cache = self.root / "cache"
+                self.assertEqual(list(cache.iterdir()) if cache.exists() else [], [])
+        source = self.synthetic_docx("<w:p><w:t>正文</w:t></w:p>", [
+            ("word/styles.xml", '<w:styles {ns}><w:style w:styleId="abc"/></w:styles>')])
+        code, _ = self.preflight_code(source)
+        self.assertEqual(code, 0)
+        probe = {"text": "😀"}
+        baseline = wf.canonical(probe) + b"\n"
+        self.assertEqual(mt.bounded_canonical(probe, len(baseline), "probe", newline=True), baseline)
+        with self.assertRaisesRegex(ValueError, "probe exceeds limit"):
+            mt.bounded_canonical(probe, len(baseline) - 1, "probe", newline=True)
+
+        label_text = "甲😀\r\n \t\n\n  [0001]字\n[０００２]终\n"
+        old = list(re.finditer(r"(?m)^\s*\[(\d{4,})\]", label_text))
+        self.assertEqual([(x["start"], x["end"], x["label"]) for x in mt.label_entries(label_text)],
+                         [(x.start(), x.end(), x[1]) for x in old])
+        self.assertEqual(next(mt.label_entries("\n" * 30000 + "[0001]"))["start"], 0)
+        with patch.object(mt, "MAX_LABEL_CHARS", 4):
+            with self.assertRaisesRegex(ValueError, "paragraph label length"):
+                list(mt.label_entries("[00001]"))
+
+
+        old_text = "[0001]\n[00002]\n"
+        labelled = self.root / "many-labels.txt"
+        labelled.write_text(old_text, encoding="utf-8")
+        pdf = self.root / "many-labels.pdf"
+        pdf.write_bytes(fixed_pdf())
+        with patch.object(mt, "MAX_LABEL_CHARS", 4), patch.object(mt, "MAX_LABELS", 1):
+            def labelled_pages(*args):
+                yield old_text, iter(())
+
+            with (patch.object(mt, "select_preflight_backend", return_value=("pypdf", "fixture", object())),
+                  patch.object(mt, "extract_pypdf", side_effect=labelled_pages)):
+                for path in (labelled, pdf):
+                    current = mt.preflight(path, self.root / "old-label-cache")
+                    self.assertEqual([item["label"] for item in wf.read_json(current["locator_path"])["entries"]
+                                      if item["kind"] == "paragraph_candidate"], ["0001", "00002"])
+                    self.assertTrue(mt.preflight(path, self.root / "old-label-cache")["cache_hit"])
+            case = self.synthetic_docx('<w:p><w:t>[00001]</w:t></w:p>')
+            rc, result = self.preflight_code(case)
+            self.assertEqual(rc, 2)
+            self.assertIn("paragraph label length", result["error"])
+
+    def test_docx_current_cache_cold_warm_legacy_and_other_converter_keys(self):
+        source = self.synthetic_docx("<w:p><w:t>图1</w:t></w:p>", [
+            ("word/header1.xml", "<w:hdr {ns}><w:p/></w:hdr>"), ("word/media/unreferenced.png", b"fixture")])
+        cache = self.root / "cache"
+        cold = mt.preflight(source, cache)
+        self.assertFalse(cold["cache_hit"])
+        with patch.object(mt, "extract_docx", wraps=mt.extract_docx) as extraction:
+            self.assertTrue(mt.preflight(source, cache)["cache_hit"])
+        self.assertEqual(extraction.call_args.args[-1], {"media/docx-image-001.png": wf.digest_bytes(b"fixture")})
+        with patch.object(mt.os, "fstat", return_value=type("ShortStat", (), {"st_size": 1})()):
+            with self.assertRaisesRegex(ValueError, "source changed during preflight"):
+                mt.read_original(source)
+        legacy_converter = {"engine": mt.ENGINE, "adapter": "stdlib-docx", "version": "1",
+                            "normalization": "xml-paragraph-lf-v1"}
+        meta = wf.read_json(Path(cold["cache_directory"]) / "manifest.json")
+        meta["identity"]["converter"] = legacy_converter
+        old = cache / wf.fingerprint(meta["identity"])
+        shutil.copytree(cold["cache_directory"], old)
+        locator = wf.read_json(old / "locator.json")
+        locator["converter"] = legacy_converter
+        del locator["image_anchors"], locator["image_metadata_sha256"]
+        (old / "locator.json").write_bytes(wf.canonical(locator))
+        meta["files"]["locator.json"] = mt.original_digest(old / "locator.json")
+        del meta["notices"], meta["metadata_sha256"]
+        for image in meta["images"]:
+            del image["anchors"], image["story_hints"], image["anchor_count"]
+        meta["warnings"] = [{"code": "additional_docx_parts", "parts": ["word/header1.xml", "word/comments.xml"]},
+                            {"code": "tables_flattened"}]
+        (old / "manifest.json").write_bytes(wf.canonical(meta))
+        verified = mt.result(old, mt.verify_material_cache(old), True, source)
+        self.assertEqual(verified["warnings"], meta["warnings"][:1])
+        self.assertEqual(verified["notices"], meta["warnings"][1:])
+        self.assertNotIn("anchors", verified["images"][0])
+        self.assertNotEqual(Path(cold["cache_directory"]), old)
+        self.assertEqual(mt.preflight(source, cache)["cache_directory"], cold["cache_directory"])
+
+        txt = mt.preflight(self.source, cache)
+        self.assertEqual(txt["converter"], {"engine": "reader-materials-2.1", "adapter": "utf8",
+                          "version": "1", "normalization": "bom-only-preserve-newlines-v1"})
+        with patch.object(mt, "MAX_MANIFEST_BYTES", 9):
+            self.assertTrue(mt.preflight(self.source, cache)["cache_hit"])
+            self.assertEqual(mt.verify_material_cache(Path(txt["cache_directory"]))["images"], [])
+        with patch.object(mt, "select_preflight_backend", return_value=("pypdfium2", "fixture", None)):
+            converter, _ = mt.converter_for(self.root / "input.pdf")
+        self.assertEqual(converter, {"engine": "reader-materials-2.1-pdfium-xref-1",
+                                     "adapter": "pypdfium2", "version": "fixture",
+                                     "normalization": "page-text-formfeed-v1"})
+
+
+        valid_old = (old / "manifest.json").read_bytes()
+        valid_locator = (old / "locator.json").read_bytes()
+        row = self.row()
+        row["sources"] = [{"source_id": "raw", **self.ref(source)}]
+        self.save([row])
+        old_command = self.cli("dispatch-prompt", self.manifest, "T1", "--preflight-dir", old)
+        self.assertEqual(old_command.returncode, 2)
+        self.assertIn("重新运行当前版本 preflight", old_command.stderr)
+        for mutation in ("mixed manifest", "mixed locator", "viewed", "negative text", "negative locator", "warnings"):
+            with self.subTest(legacy_mutation=mutation):
+                damaged = json.loads(valid_old)
+                damaged_locator = json.loads(valid_locator)
+                if mutation == "mixed manifest":
+                    damaged["images"][0]["anchors"] = []
+                elif mutation == "mixed locator":
+                    damaged_locator["image_anchors"] = []
+                elif mutation == "viewed":
+                    damaged["images"][0]["viewed"] = True
+                elif mutation == "negative text":
+                    damaged["text_chars"] = -1
+                elif mutation == "negative locator":
+                    damaged_locator["entries"][0]["end"] = -1
+                else:
+                    damaged["warnings"] = []
+                (old / "locator.json").write_bytes(wf.canonical(damaged_locator))
+                damaged["files"]["locator.json"] = mt.original_digest(old / "locator.json")
+                (old / "manifest.json").write_bytes(wf.canonical(damaged))
+                if mutation != "warnings":
+                    with self.assertRaisesRegex(ValueError, "cache damaged"):
+                        mt.verify_material_cache(old)
+                with self.assertRaisesRegex(ValueError, "重新运行当前版本 preflight"):
+                    mt.verify_material_cache(old, sources=row["sources"])
+
+        for obsolete in (mt.LEGACY_DOCX_CONVERTER, *mt.RETIRED_DOCX_CONVERTERS):
+            forged_meta = wf.read_json(Path(cold["cache_directory"]) / "manifest.json")
+            forged_meta["identity"]["converter"] = obsolete
+            forged_meta["warnings"] = []
+            forged_meta["images"][0]["viewed"] = True
+            forged = self.root / "forged" / wf.fingerprint(forged_meta["identity"])
+            shutil.copytree(cold["cache_directory"], forged)
+            (forged / "manifest.json").write_bytes(wf.canonical(forged_meta))
+            if obsolete != mt.LEGACY_DOCX_CONVERTER:
+                with self.assertRaisesRegex(ValueError, "重新运行当前版本 preflight"):
+                    mt.verify_material_cache(forged)
+            else:
+                with self.assertRaisesRegex(ValueError, "mixed-generation legacy DOCX"):
+                    mt.verify_material_cache(forged)
+            attempted = self.batch_cli("dispatch-prompt", self.manifest, "T1", "--preflight-dir", forged)
+            self.assertEqual(attempted.returncode, 2)
+            self.assertIn("重新运行当前版本 preflight", attempted.stderr)
+
+    def test_docx_cache_rejects_edits_and_truncated_payload(self):
+        source = self.synthetic_docx('<w:p><w:t>图1</w:t><a:blip r:embed="img"/></w:p>', [
+            ("word/_rels/document.xml.rels", self.image_relationships(("img", "media/one.png"))),
+            ("word/media/one.png", b"fixture")])
+        cache = self.root / "cache"
+        result = mt.preflight(source, cache)
+        folder = Path(result["cache_directory"])
+        path = folder / "manifest.json"
+        valid = path.read_bytes()
+        for key, value in (("viewed", True), ("identity_confirmed", True), ("figure", "图1"), ("page", 1),
+                           ("anchor_count", True), ("anchor_count", 2), ("story_hints", []),
+                           ("anchors", {}), ("original_member", "word/media/../one.png")):
+            with self.subTest(key=key, value=value):
+                bad = json.loads(valid)
+                bad["images"][0][key] = value
+                path.write_bytes(wf.canonical(bad))
+                with self.assertRaisesRegex(ValueError, "cache damaged"):
+                    mt.preflight(source, cache)
+        for key, value in (("paragraph", 8), ("in_table", 1), ("entry_id", "page:1"), ("story", "word/footer1.xml")):
+            with self.subTest(anchor=key):
+                bad = json.loads(valid)
+                bad["images"][0]["anchors"][0][key] = value
+                path.write_bytes(wf.canonical(bad))
+                with self.assertRaisesRegex(ValueError, "cache damaged"):
+                    mt.verify_material_cache(folder)
+        bad = json.loads(valid)
+        bad["images"][0]["anchors"][0]["context"][0]["text"] = "fraud"
+        path.write_bytes(wf.canonical(bad))
+        with self.assertRaisesRegex(ValueError, "cache damaged"):
+            mt.verify_material_cache(folder)
+        path.write_bytes(valid)
+        table = Path(result["locator_path"])
+        table.write_bytes(table.read_bytes()[:-1])
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            mt.verify_material_cache(folder)
+        with patch.object(mt, "MAX_MANIFEST_BYTES", 9):
+            with self.assertRaisesRegex(ValueError, "manifest.json exceeds limit"):
+                mt.verify_material_cache(folder)
+
+
+        source = self.synthetic_docx(
+            '<w:p><w:t>第一段</w:t><a:blip r:embed="img"/></w:p><w:p><w:t>第二段</w:t></w:p>',
+            [("word/_rels/document.xml.rels", self.image_relationships(("img", "media/one.png"))),
+             ("word/media/one.png", b"fixture"),
+             ("word/footer1.xml", "<w:ftr {ns}><w:p><w:t>需核页脚</w:t></w:p></w:ftr>")])
+        rc, packet = self.preflight_code(source, cache)
+        self.assertEqual(rc, 1)
+        folder = Path(packet["cache_directory"])
+        manifest_path, locator_path = folder / "manifest.json", folder / "locator.json"
+        valid_manifest, valid_locator = manifest_path.read_bytes(), locator_path.read_bytes()
+        row = self.row()
+        row["sources"] = [{"source_id": "raw", **self.ref(source)}]
+        self.save([row])
+
+        def reinforce(meta, locator):
+            locator["image_anchors"] = mt.docx_image_index(meta["images"])
+            locator["image_metadata_sha256"] = wf.digest_bytes(wf.canonical(meta["images"]))
+            locator_path.write_bytes(wf.canonical(locator) + b"\n")
+            meta["files"]["locator.json"] = mt.original_digest(locator_path)
+            meta["metadata_sha256"] = mt.docx_metadata_digest(meta)
+            manifest_path.write_bytes(wf.canonical(meta) + b"\n")
+
+        for mutation in ("warnings stripped", "negative text length", "negative end", "wrong paragraph", "fabricated prose"):
+            with self.subTest(mutation=mutation):
+                meta, locator = json.loads(valid_manifest), json.loads(valid_locator)
+                anchor = meta["images"][0]["anchors"][0]
+                if mutation == "warnings stripped":
+                    meta["warnings"] = []
+                elif mutation == "negative text length":
+                    meta["text_chars"] = -1
+                elif mutation == "negative end":
+                    locator["entries"][0]["end"] = -1
+                elif mutation == "wrong paragraph":
+                    anchor["paragraph"], anchor["entry_id"] = 2, "paragraph:2"
+                else:
+                    anchor["context"][0]["text"] = "虚构"
+                reinforce(meta, locator)
+                error = self.preflight_code(source, cache)
+                self.assertEqual(error[0], 2)
+                if mutation == "wrong paragraph":
+                    self.assertIn("verified original material", error[1]["error"])
+                cmd_out, cmd_err = io.StringIO(), io.StringIO()
+                with redirect_stdout(cmd_out), redirect_stderr(cmd_err):
+                    dispatch_rc = rt.main(["dispatch-prompt", str(self.manifest), "T1", "--preflight-dir", str(folder)])
+                self.assertEqual(dispatch_rc, 2, cmd_out.getvalue())
+                self.assertIn("dispatch_prompt_error", cmd_err.getvalue())
+
+        meta, locator = json.loads(valid_manifest), json.loads(valid_locator)
+        meta["identity"]["converter"]["engine"] = "unknown-cache-engine"
+        locator["converter"] = meta["identity"]["converter"]
+        reinforce(meta, locator)
+        renamed = folder.with_name(wf.fingerprint(meta["identity"]))
+        folder.rename(renamed)
+        command = self.cli("dispatch-prompt", self.manifest, "T1", "--preflight-dir", renamed)
+        self.assertEqual(command.returncode, 2, command.stdout)
+        self.assertIn("unknown cache converter", command.stderr)
+
+    def test_docx_concurrent_cache_writers_converge(self):
+        source = self.synthetic_docx("<w:p><w:t>并发缓存</w:t></w:p>")
+        barrier, extract = Barrier(2), mt.extract
+        cache = self.root / "cache"
+
+        def simultaneous(*args):
+            result = extract(*args)
+            barrier.wait(timeout=15)
+            return result
+
+        with patch.object(mt, "extract", side_effect=simultaneous), ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(mt.preflight, source, cache) for _ in range(2)]
+            results = [future.result(timeout=25) for future in futures]
+        self.assertEqual({x["cache_hit"] for x in results}, {False, True})
+        self.assertEqual(len(list(cache.iterdir())), 1)
+        self.assertEqual(results[0]["locator_sha256"], results[1]["locator_sha256"])
+
+    def test_docx_dispatch_opens_compact_index_without_neighbor_text_or_manifest(self):
+        source = self.synthetic_docx(
+            '<w:p><w:t>neighbor prose fixture</w:t></w:p><w:p><a:blip r:embed="img"/></w:p>',
+            [("word/_rels/document.xml.rels", self.image_relationships(("img", "media/one.png"))),
+             ("word/media/one.png", b"fixture")])
+        result = mt.preflight(source, self.root / "cache")
+        row = self.row()
+        row["sources"] = [{"source_id": "raw", **self.ref(source)}]
+        self.save([row])
+        cmd = self.cli("dispatch-prompt", self.manifest, "T1", "--task-type", "design-invalidity",
+                       "--preflight-dir", result["cache_directory"])
+        self.assertEqual(cmd.returncode, 0, cmd.stderr)
+        packet = json.loads(cmd.stdout)
+        allowed = packet["allowed_inputs"]["preflight"]["files"]
+        self.assertEqual({Path(x).name for x in allowed}, {"locator.json", "text.txt", "docx-image-001.png"})
+        self.assertNotIn("neighbor prose fixture", cmd.stdout)
+        self.assertNotIn("source_quote", json.dumps(packet["allowed_inputs"]["preflight"]))
+        self.assertIn("文末决定主文", cmd.stdout)
+        self.assertEqual(wf.read_json(result["locator_path"])["image_anchors"][0]["anchors"],
+                         [{"paragraph": 2, "entry_id": "paragraph:2", "in_table": False}])
+
+    def test_scans_skip_lock_names_before_count_hash_or_page_probe(self):
+        folder = self.root / "incoming"
+        folder.mkdir()
+        lock = folder / "~$draft.docx"
+        lock.write_bytes(b"lock fixture")
+        libre = folder / ".~lock.x.docx#"
+        libre.write_bytes(b"lock fixture")
+        self.assertEqual(rt.scope_preview([folder])["candidate_count"], 0)
+        output = self.root / "lock-only.jsonl"
+        self.assertEqual(self.cli("init-manifest", folder, "--output", output).returncode, 2)
+        self.assertFalse(output.exists())
+        with patch.object(rt.FileReader, "digest", side_effect=AssertionError("must not hash lock")):
+            inventory = rt.inventory(folder)
+        self.assertEqual(inventory["files"], [])
+        self.assertEqual(set(inventory["skipped"]), {lock.name, libre.name})
+        self.assertEqual(rt.scope_preview([lock])["notices"][0]["code"], "explicit_lock_file")
+        explicit = self.cli("init-manifest", lock, "--output", output)
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(json.loads(explicit.stdout)["notices"][0]["code"], "explicit_lock_file")
+        self.assertEqual(self.cli("scope-preview", libre).returncode, 2)
+        with self.assertRaisesRegex(ValueError, "duplicate input"):
+            rt.scope_preview([lock, lock])
+        for number in range(10):
+            (folder / f"sample-{number}.pdf").touch()
+        for pages, trigger in ((300, False), (301, True)):
+            with patch.object(mt, "probe_pdf_page_count", side_effect=[pages, *([None] * 9)]) as probe:
+                report = rt.scope_preview([folder])
+            self.assertEqual(probe.call_count, 10)
+            self.assertEqual(report["known_pdf_pages"], pages)
+            self.assertIs(report["requires_confirmation"], trigger)
+        with patch.object(mt, "probe_pdf_page_count", side_effect=AssertionError("must not probe 11")):
+            report = rt.scope_preview([folder, lock])
+        self.assertEqual(report["candidate_count"], 11)
+        self.assertTrue(report["requires_confirmation"])
+        self.assertEqual(len(rt.inventory(folder)["files"]), 10)
+
+
+        libre_supported = folder / ".~lock.fixture.docx"
+        libre_supported.write_bytes(b"lock with supported suffix")
+        self.assertIn(libre_supported.name, rt.inventory(folder)["skipped"])
+        self.assertEqual(rt.scope_preview([folder])["candidate_count"], 10)
+        self.assertEqual(rt.scope_preview([libre_supported])["notices"][0]["code"], "explicit_lock_file")
+        direct_manifest = self.root / "explicit-libre.jsonl"
+        explicit = self.cli("init-manifest", libre_supported, "--output", direct_manifest)
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(json.loads(explicit.stdout)["notices"][0]["code"], "explicit_lock_file")
+        direct_inventory = self.cli("inventory", libre_supported)
+        self.assertEqual(direct_inventory.returncode, 2)
+        self.assertIn("directory", direct_inventory.stderr)
+
+    def test_scope_uses_complete_explicit_cn_application_numbers_without_false_groups(self):
+        folder = self.root / "names"
+        folder.mkdir()
+        names = [
+            "CN203010000001.0_WX7654321_20300201_早轮.docx",
+            "CN203010000001_9876543_20300202_后轮.docx",
+            "CN203010000001.0_另一轮.docx",
+            "CN203010000002.X_校验冲突甲.docx", "CN203010000002.2_校验冲突乙.docx",
+            "CN203010000002_校验缺失.docx", "CN203010000001.0_CN203010000002_多号.docx",
+            "CN203010000001.0_US203010000003_外国号.docx", "US203010000001_非CN.docx",
+            "CN203010000001A_公开号.docx", "XCN203010000001_前缀.docx",
+            "CN2030100000012_十三位.docx", "CN203010000001.10_残缺边界.docx",
+            "CN20301000000120301000_长号.docx", "WX7654321_只决定号.docx",
+            "20300203_同名.docx", "20300204_同名.docx",
+            "CN203010000005_题目XCN203010000005.docx",
+        ]
+        for name in names:
+            (folder / name).touch()
+        with patch.object(rt.FileReader, "digest", side_effect=AssertionError("preview must not hash")):
+            result = rt.scope_preview([folder])
+        self.assertEqual(result["candidate_count"], len(names))
+        group, = result["possible_application_number_groups"]
+        self.assertEqual(group["application_number"], "CN203010000001")
+        self.assertEqual(group["check_digit"], "0")
+        self.assertEqual({Path(path).name for path in group["paths"]}, set(names[:3]))
+        titles = {Path(i["path"]).name: (i["title_hint"], i["number_hint"]) for i in result["candidates"]}
+        for name in names[10:11] + names[12:17]:
+            self.assertEqual(titles[name], (Path(name).stem, None))
+        self.assertEqual(titles[names[-1]][0], "题目XCN203010000005")
+        self.assertEqual(titles[names[0]][0], "WX7654321_20300201_早轮")
+
+
+        foreign = "CN203010000001.0_JP203010000003_独立国别歧义.docx"
+        width_conflicts = ("CN203010000001.0_２０３０１０００００１１．７_全角校验位.docx",
+                           "CN203010000001.0_ＪＰ　２０２３－１２３４５６_全角空格.docx")
+        extra_conflicts = ("CN203010000001.0_FI203010000019_外号.docx",
+                           "CN203010000001.0_JP2023-123456_连字符.docx",
+                           "CN203010000001.0_ＪＰ２０２３－１２３４５６_全角连字符.docx",
+                           "CN203010000001.0_203010000011.7_裸申请号.docx", *width_conflicts)
+        wide = "CN203010000001１_全角尾数.docx"
+        second = ("CN203010000010_甲组.docx", "CN203010000010_乙组.docx")
+        ordered = ("CN223456789A_组合甲.docx", "CN223456790A_组合甲.docx",
+                   "CN223456791A_组合乙.docx", "CN223456792A_组合乙.docx")
+        for name in (foreign, wide, *second, *ordered, *extra_conflicts):
+            (folder / name).touch()
+        current = rt.scope_preview([folder])
+        self.assertEqual(current["candidate_count"], len(names) + 8 + len(extra_conflicts))
+        self.assertEqual([g["application_number"] for g in current["possible_application_number_groups"]],
+                         ["CN203010000001", "CN203010000010"])
+        self.assertEqual({Path(path).name for path in current["possible_application_number_groups"][0]["paths"]},
+                         set(names[:3]))
+        self.assertTrue(set(width_conflicts).isdisjoint(
+            Path(path).name for group in current["possible_application_number_groups"] for path in group["paths"]))
+        self.assertIsNone(next(x["number_hint"] for x in current["candidates"] if Path(x["path"]).name == wide))
+        self.assertEqual([[Path(path).name for path in g] for g in current["possible_family_or_divisional_groups"][-2:]],
+                         [list(ordered[:2]), list(ordered[2:])])
+
+    def test_2026_12_11_design_checkpoint_expires_with_general_unchanged(self):
+        self.save([self.row()])
+        state = self.state()
+        folder = self.root / "checkpoints"
+        current = Path(wf.checkpoint(self.manifest, "T1", state, folder, "design-invalidity")["path"])
+        baseline = wf.read_json(current)
+        baseline["bindings"]["specialty"]["guide_sha256"] = "ab97746d8cd2e169b85549f47affeead6b31d8427c03b3950ac22a9695ab532f"
+        old = folder / (wf.fingerprint(baseline) + ".json")
+        old.write_bytes(wf.canonical(baseline) + b"\n")
+        result = wf.resume(self.manifest, "T1", old, "design-invalidity")
+        self.assertTrue(result["stale"])
+        self.assertEqual(result["changed_bindings"], ["specialty"])
+        general = Path(wf.checkpoint(self.manifest, "T1", state, folder, "general")["path"])
+        self.assertFalse(wf.resume(self.manifest, "T1", general, "general")["stale"])
+
+
+        # Schema and guide fingerprint from the 2026.12.11 maintenance snapshot.
+        row = self.row()
+        old_bindings = {"context_sha256": wf.fingerprint(row["context"]),
+                        "source_sha256": {"raw": row["sources"][0]["sha256"]},
+                        "analysis_sha256": row["analysis"]["sha256"]}
+        saved_state = wf.read_json(state)
+        for kind in ("general", "drafting"):
+            with self.subTest(baseline_task_type=kind):
+                bindings = deepcopy(old_bindings)
+                if kind == "drafting":
+                    bindings["specialty"] = {"task_type": "drafting", "guide_sha256": "56a1b9b0b3ef79ba1068d7926c569be871d65bc33f5ee34faacebc4d2a9bf4f5"}
+                previous = {"kind": "reading_checkpoint", "schema_version": 1, "task_id": "T1",
+                            "created_at": "2026-12-11T00:00:00+00:00", "provisional": True,
+                            "bindings": bindings, "state": saved_state}
+                old_path = folder / (wf.fingerprint(previous) + ".json")
+                old_path.write_bytes(wf.canonical(previous) + b"\n")
+                resumed = wf.resume(self.manifest, "T1", old_path, kind)
+                self.assertFalse(resumed["stale"])
+                self.assertEqual(resumed["changed_bindings"], [])
+                self.assertEqual(resumed["checkpoint"]["position"], saved_state["position"])
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPTS / "reader_tools.py"),
+                               *map(str, args)], capture_output=True, encoding="utf-8")
+
+    def test_bad_schema_and_duplicate_id_are_errors(self):
+        row = self.row()
+        self.save([row, row])
+        self.assertIn("duplicate_task_id", self.codes(rt.check(self.manifest)))
+        row["progress"]["text"] = "invented"
+        self.save([row])
+        self.assertIn("invalid_record", self.codes(rt.check(self.manifest)))
+
+    def test_cli_all_new_entrypoints(self):
+        row = self.row()
+        self.save([row])
+        def run(*args):
+            result = subprocess.run([sys.executable, str(SCRIPTS / "reader_tools.py"), *map(str, args)],
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 2, result.stderr.decode("utf-8"))
+            return json.loads(result.stdout.decode("utf-8"))
+        snap = self.root / "snapshot.json"
+        self.assertEqual(run("check", self.manifest)["issues"], [])
+        self.assertEqual(run("next", self.manifest)["queues"]["resume"], [])
+        run("snapshot", self.manifest, "--output", snap)
+        self.assertEqual(run("impact", snap, snap)["affected"], [])
+        saved = run("checkpoint", self.manifest, "T1", self.state(), "--directory", self.root / "saved")
+        self.assertFalse(run("resume", self.manifest, "T1", saved["path"])["stale"])
+        run("migrate", self.manifest, "--output", self.root / "migrated.jsonl")
+        self.assertFalse(run("preflight", self.source, "--cache-dir", self.root / "cache")["cache_hit"])
+
+
+    def batch_cli(self, *args, **kwargs):
+        if __package__:
+            from .test_build_handoff import run_cli_in_batch
+        else:
+            from test_build_handoff import run_cli_in_batch
+        return run_cli_in_batch(self, SCRIPTS / "reader_tools.py", *args, **kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

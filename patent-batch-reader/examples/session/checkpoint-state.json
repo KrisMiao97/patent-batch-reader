@@ -1,0 +1,10 @@
+{
+  "position": {"source_id": "text", "locator": "第2段末尾"},
+  "next_entry": {"source_id": "text", "locator": "第3段替代实施例"},
+  "read_ranges": ["第1段至第2段"],
+  "terms": [{"term": "阀片", "meaning": "安装在壶嘴内部、能够转动的部件"}],
+  "claim_example_links": [],
+  "conditions": ["使用者向外倒水", "停止倒水"],
+  "conflicts": [],
+  "open_questions": ["需回查弹簧与配重是否是替代关系"]
+}

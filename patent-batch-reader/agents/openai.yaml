@@ -1,0 +1,4 @@
+interface:
+  display_name: "专利批量阅读"
+  short_description: "按整篇阅读专利或外观无效决定，核查图文证据，开展技术理解、写法学习和案件比较"
+  default_prompt: "使用 $patent-batch-reader 按材料和问题选择标准阅读或严格留档。先判断是否需要大批量预览，按实际范围读原文和关键图页。逐篇核对再比较，在文末简短说明实际核查和复核范围。"

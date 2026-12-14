@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "fictional": true,
+  "sources": [
+    {
+      "id": "text",
+      "publication": null,
+      "publication_note": "虚构教学文本，无专利公开号。",
+      "version": "中文第1版（虚构教学示例）",
+      "path": "source.txt",
+      "sha256": "9e131482d17ee2e561bd8f55bb236815bc8860c0d7c9e8531d6ce8ab8a7bf87c"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "E01",
+      "source_id": "text",
+      "locations": [
+        "[0004]"
+      ],
+      "kind": "disclosure",
+      "statement": "烹调含油食材时，排气可能携带油烟。",
+      "conditions": {
+        "state": "stated",
+        "values": [
+          "烹调含油食材时"
+        ]
+      }
+    },
+    {
+      "id": "E02",
+      "source_id": "text",
+      "locations": [
+        "[0021]"
+      ],
+      "kind": "disclosure",
+      "statement": "过滤组件20位于出风通道10的出口端，以卡扣30固定。",
+      "conditions": {
+        "state": "not_applicable",
+        "values": [],
+        "reason": "记录第二实施例的静态位置和连接。"
+      }
+    },
+    {
+      "id": "E03",
+      "source_id": "text",
+      "locations": [
+        "[0022]"
+      ],
+      "kind": "disclosure",
+      "statement": "排气沿出风通道10流动，经由过滤组件20后从出风口排出。",
+      "conditions": {
+        "state": "stated",
+        "values": [
+          "第二实施例",
+          "风机40运行时"
+        ]
+      }
+    },
+    {
+      "id": "E04",
+      "source_id": "text",
+      "locations": [
+        "[0023]"
+      ],
+      "kind": "claimed_effect",
+      "statement": "申请人声称第二实施例能够减少随排气排出的油烟。",
+      "conditions": {
+        "state": "unknown",
+        "values": [],
+        "reason": "正文未给出效果测试工况、量化值或比较基准。"
+      }
+    },
+    {
+      "id": "E05",
+      "source_id": "text",
+      "locations": [
+        "权利要求1"
+      ],
+      "kind": "disclosure",
+      "statement": "权利要求1要求过滤组件设置在出风通道内。",
+      "conditions": {
+        "state": "not_applicable",
+        "values": [],
+        "reason": "记录权利要求的结构位置限定。"
+      }
+    },
+    {
+      "id": "E06",
+      "source_id": "text",
+      "locations": [
+        "权利要求2"
+      ],
+      "kind": "disclosure",
+      "statement": "权利要求2引用权利要求1，并限定卡扣固定。",
+      "conditions": {
+        "state": "not_applicable",
+        "values": [],
+        "reason": "记录权利要求的引用关系和固定方式限定。"
+      }
+    },
+    {
+      "id": "E07",
+      "source_id": "text",
+      "locations": [
+        "[0024]"
+      ],
+      "kind": "disclosure",
+      "statement": "第三实施例的过滤组件20以螺钉连接出风通道10。",
+      "conditions": {
+        "state": "not_applicable",
+        "values": [],
+        "reason": "记录第三实施例的静态连接。"
+      }
+    },
+    {
+      "id": "E08",
+      "source_id": "text",
+      "locations": [
+        "[0019]"
+      ],
+      "kind": "disclosure",
+      "statement": "说明书一般描述中，过滤组件20设置在出风通道10内。",
+      "conditions": {
+        "state": "not_applicable",
+        "values": [],
+        "reason": "记录一般描述中的结构位置。"
+      }
+    }
+  ]
+}
