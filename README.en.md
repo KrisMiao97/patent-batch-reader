@@ -57,4 +57,8 @@ passages, or figures as evidence.
 
 The scripts process only authorized material. They do not automatically call external models or transmit files. Keep source documents, research records, and caches outside the skill directory. The output supports technical research and documentation and does not constitute legal advice.
 
+<p align="center">
+  <a href="https://github.com/oil-oil/beautify-github-readme"><img src="./assets/readme/made-with-beautify.svg" width="300" alt="README made with beautify-github-readme"></a>
+</p>
+
 [MIT License](LICENSE)

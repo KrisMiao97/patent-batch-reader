@@ -57,4 +57,8 @@
 
 脚本只处理本次授权范围内的材料，不自动调用外部模型或外发文件。将原件、研究记录和缓存保存在技能目录之外。阅读结果用于技术研究和整理，不构成法律意见。
 
+<p align="center">
+  <a href="https://github.com/oil-oil/beautify-github-readme"><img src="./assets/readme/made-with-beautify.svg" width="300" alt="README made with beautify-github-readme"></a>
+</p>
+
 [MIT 许可证](LICENSE)
