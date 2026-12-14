@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="674" viewBox="0 0 1200 674" role="img" aria-labelledby="title desc">
+  <title id="title">Choose a mode, then check scope</title>
+  <desc id="desc">Choose standard reading and comparison by default. In strict audit and handoff, use records, a six-column technical findings table, checkpoints, and Schema 1 handoff as needed. Both modes pause above 10 authorized candidate documents or above 300 known physical PDF pages. Record unknown pages as unknown. Skip the pause only with explicit full-read approval or when actually resuming from an existing inventory. Both modes read each document and check text and representative figures as needed. Isolation depends on the host and authorization. For design invalidity studies, review the issues, parties' arguments and objections, evidence combinations, and figures. Confirm the outcome in the final operative part.</desc>
+  <rect x="1" y="1" width="1198" height="672" rx="16" fill="#FBF8F3" stroke="#DDD3C2" stroke-width="2"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <text x="56" y="98" font-size="44" font-weight="750">Choose a mode, then check scope</text>
+    <g id="reading-modes">
+      <rect x="56" y="128" width="520" height="140" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
+      <rect x="624" y="128" width="520" height="140" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
+      <text x="78" y="169" font-size="36" font-weight="700">Standard reading</text>
+      <rect x="469" y="144" width="87" height="30" rx="8" fill="#1F6558"/>
+      <text x="512.5" y="166" text-anchor="middle" font-size="19" font-weight="700" fill="#FBF8F3">Default</text>
+      <text x="646" y="169" font-size="36" font-weight="700">Strict audit &amp; handoff</text>
+      <text x="78" y="206" font-size="22">
+        <tspan x="78">Small comparisons or focused questions</tspan>
+        <tspan x="78" dy="32">No mandatory ledger for up to 10 documents</tspan>
+      </text>
+      <text x="646" y="206" font-size="22">
+        <tspan x="646">Batch audits, records, resuming or skill handoff</tspan>
+        <tspan x="646" dy="32">6-column table, checkpoints or Schema 1</tspan>
+      </text>
+    </g>
+    <path d="M316 268v15h568v-15 M600 283v17m-7-7 7 7 7-7" fill="none" stroke="#1F6558" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="scope-check">
+      <rect x="56" y="302" width="1088" height="161" rx="10" fill="#FBF8F3" stroke="#B23A2A" stroke-width="2"/>
+      <text x="78" y="345" font-size="36" font-weight="700">Shared scope check</text>
+      <text x="1120" y="343" text-anchor="end" font-size="23" font-weight="750" fill="#B23A2A">&gt; 10 originals or &gt; 300 known physical PDF pages</text>
+      <text x="78" y="381" font-size="22">
+        <tspan x="78">Count authorized originals only. Preview the file list, titles and application clues.</tspan>
+        <tspan x="78" dy="32">Wait for scope and batching. Record unknown page counts as unknown.</tspan>
+        <tspan x="78" dy="32">Skip the pause only for an approved full read or a real resume from an existing inventory.</tspan>
+      </text>
+    </g>
+    <path d="M600 463v29m-7-7 7 7 7-7" fill="none" stroke="#1F6558" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="source-review">
+      <rect x="56" y="494" width="1088" height="131" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
+      <text x="78" y="536" font-size="36" font-weight="700">Read and verify each document</text>
+      <path d="M600 554v57" stroke="#1F6558" stroke-width="2"/>
+      <text x="78" y="572" font-size="22">
+        <tspan x="78">Check source text and key figures as needed.</tspan>
+        <tspan x="78" dy="32">Isolation depends on the host and authorization.</tspan>
+      </text>
+      <text x="627" y="572" font-size="22">
+        <tspan x="627">Design: issues, objections, evidence sets, figures.</tspan>
+        <tspan x="627" dy="32">Confirm outcomes in the final operative part.</tspan>
+      </text>
+    </g>
+  </g>
+</svg>

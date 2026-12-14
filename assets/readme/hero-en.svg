@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
+  <title id="title">Patent Batch Reader</title>
+  <desc id="desc">Read patent PDFs, DOCX files, and design patent invalidity decisions. Trace findings to a source version, passage, or figure. The fictional text-only specimen shows an outlet and clip, an outlet missing from claim 1, and an applicant assertion.</desc>
+  <rect x="1" y="1" width="1198" height="378" rx="16" fill="#FBF8F3" stroke="#DDD3C2" stroke-width="2"/>
+  <g id="lead" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <text x="56" y="85" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700" fill="#B23A2A" letter-spacing="1">AGENT SKILL · v2026.12.13</text>
+    <text x="54" y="164" font-size="56" font-weight="750" letter-spacing="-1">Patent Batch Reader</text>
+    <text x="56" y="214" font-size="23">
+      <tspan x="56">Read patent PDFs, DOCX and design invalidity decisions.</tspan>
+      <tspan x="56" dy="33">Trace findings to a source version, passage or figure.</tspan>
+    </text>
+    <path d="M56 277h558" stroke="#DDD3C2" stroke-width="2"/>
+    <text x="56" y="311" font-size="19" font-weight="650" fill="#5C5349">PDF / DOCX  ·  Two modes  ·  Scope check  ·  Evidence handoff</text>
+  </g>
+  <g id="specimen" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <path d="M674 93V64q0-8 8-8h149l16 15h267q8 0 8 8v12" fill="#F3EDE2" stroke="#6B5F52" stroke-width="2"/>
+    <rect x="675" y="84" width="469" height="245" rx="10" fill="#F3EDE2" stroke="#6B5F52" stroke-width="2"/>
+    <rect x="660" y="74" width="471" height="243" rx="10" fill="#FBF8F3" stroke="#6B5F52" stroke-width="2"/>
+    <rect x="661" y="75" width="469" height="58" rx="9" fill="#F3EDE2"/>
+    <path d="M660 133h471" stroke="#6B5F52" stroke-width="2"/>
+    <text x="687" y="112" font-size="23" font-weight="700">Fictional text-only specimen</text>
+    <path d="M685 192h421m-421 52h421" fill="none" stroke="#6B5F52"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700" fill="#1F6558">
+      <text x="687" y="171">[0021] E02</text>
+      <text x="687" y="223">Claim 1 E05</text>
+      <text x="687" y="275" fill="#B23A2A">[0023] E04</text>
+    </g>
+    <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M823 164h25m-6-6 6 6-6 6 M823 216h25m-6-6 6 6-6 6" stroke="#1F6558"/>
+      <path d="M823 268h25m-6-6 6 6-6 6" stroke="#B23A2A"/>
+    </g>
+    <g font-size="22" font-weight="650">
+      <text x="864" y="171">F02 Outlet / F03 Clip</text>
+      <text x="864" y="223">No outlet specified</text>
+      <text x="864" y="275" fill="#B23A2A">Applicant assertion</text>
+    </g>
+  </g>
+</svg>

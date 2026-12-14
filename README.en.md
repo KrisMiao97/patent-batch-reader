@@ -1,42 +1,60 @@
 # Patent Batch Reader
 
-[简体中文](README.md) · [Changelog](CHANGELOG.md) · [Project website](https://krismiao.com/skills/patent-batch-reader/)
+<p align="center"><img src="./assets/readme/hero-en.svg" width="100%" alt="Patent Batch Reader Agent Skill v2026.12.13. Read patent PDFs, DOCX files, and design patent invalidity decisions, then trace findings to a version, passage, or figure. A fictional text-only specimen shows the outlet and clip in embodiment 2, the absence of an outlet limitation in claim 1, and the applicant's claim about reducing oil fumes."></p>
 
-Read individual documents or batches of patent PDFs, DOCX files, and design patent invalidity decisions. Use the skill to explain how a mechanism works, compare technical approaches, or study how claims and descriptions are drafted. Findings can be checked against the relevant document version, passage, quotation, or figure.
+[简体中文](README.md) · [Project website](https://krismiao.com/skills/patent-batch-reader/) · [Changelog](CHANGELOG.md)
 
-## Reading modes
+Read one document or a batch of patent PDFs, DOCX files, and design patent invalidity decisions. Use the skill to explain a mechanism, compare technical approaches, or study how claims and descriptions are drafted. Trace findings back to the relevant document version, claim, passage, or figure.
 
-| Mode | Typical use | Output |
-| --- | --- | --- |
-| Standard reading and comparison | Single documents, small batches, and focused questions | Read the agreed material, inspect representative figures as needed, and explain the technology or compare approaches. |
-| Strict audit and handoff | Batch audit, traceable records, resuming work, or handing findings to another skill | Preserve sources, findings, evidence, and review status. Use checkpoints when work spans sessions. |
+## Example · Where does the air fryer filter sit?
 
-When the authorized set exceeds **10 candidate source documents** or **300 known physical PDF pages**, the skill normally previews the file list, titles, and application clues and waits for confirmation of scope, depth, and batching. It can proceed with explicit approval to read the entire set or when resuming from an agreed inventory. Unknown page counts are recorded as unknown.
+<p align="center"><img src="./assets/readme/proof-evidence-en.svg" width="100%" alt="Fictional text-only air fryer example. Claim 1 (E05 to F06) places the filter assembly inside the exhaust duct without specifying the outlet or a clip. Claim 2 (E06 to F07) depends on claim 1 and adds clip fastening, with no outlet limitation. Embodiment 2 at [0021] (E02) supports the outlet location (F02) and clip fastening (F03). Embodiment 3 at [0024] (E07 to F08) only describes switching to screws. At [0023] (E04 to F05) the applicant claims reduced oil fumes. The full example gives no test data."></p>
 
-For technical patents, inspect claims, descriptions, figures, tables, and formulas as needed. For design patent invalidity decisions, record the parties' arguments, challenges to evidence, combinations of designs, the panel's reasoning, and which figures were checked. Use the operative part at the end to confirm the outcome. See the [skill entry point](patent-batch-reader/SKILL.md) and [tool guide](patent-batch-reader/references/automation.md) for reading options and document dependencies.
+The fictional teaching text is the first Chinese version and contains only text. The reading record uses `E` IDs to locate evidence in the source and `F` IDs to record the facts or assertions that evidence supports.
 
-## Installation
+- **Claims.** Claim 1 (`E05 → F06`) specifies a filter assembly inside the exhaust duct without specifying the outlet end or a clip. Claim 2 (`E06 → F07`) depends on claim 1 and adds clip fastening. Neither claim specifies the outlet end.
+- **Embodiments.** Embodiment 2 at [0021] (`E02`) discloses the outlet location (`F02`) and clip fastening (`F03`) as separate facts. Embodiment 3 at [0024] (`E07 → F08`) only describes switching to screws.
+- **Effect.** At [0023] (`E04 → F05`), the applicant claims that embodiment 2 reduces oil fumes carried out with the exhaust. The full example gives no test data.
 
-### GitHub Release ZIP
+[Full reading record](patent-batch-reader/examples/air-fryer/analysis.md) · [Teaching text](patent-batch-reader/examples/air-fryer/source.txt)
 
-Download `patent-batch-reader-v<version>.zip` from [GitHub Releases](https://github.com/KrisMiao97/patent-batch-reader/releases). You can compare its checksum against `SHA256SUMS.txt` from the same release. Extract it and copy the entire `patent-batch-reader/` folder into the skills directory for Codex, Claude, or another host that supports Agent Skills. Follow the host's activation instructions and keep [SKILL.md](patent-batch-reader/SKILL.md) at the top level of the copied folder.
+## How it works · Choose a mode and confirm the scope
 
-In Codex, for example, ask:
+<p align="center"><img src="./assets/readme/workflow-modes-en.svg" width="100%" alt="Choose standard reading and comparison by default, or strict audit and handoff for records, checkpoints, and sharing evidence. Both modes pause for a scope preview above 10 authorized candidate source documents or 300 known physical PDF pages. Record unknown counts as unknown. Proceed directly only with explicit approval to read everything or when actually resuming from an existing inventory. Read each document and check the source and representative figures as needed. Isolation depends on host capabilities and authorization. In design invalidity decisions, review the issues, evidence, and figures, and confirm the outcome in the final operative part."></p>
 
-```text
-Use $patent-batch-reader to read these two PDFs. Explain how each design
-secures the part, compare assembly and removal, and cite the claims,
-passages, or figures that support the comparison.
-```
+1. **Choose a reading mode.** Use **standard reading and comparison** by default for one or two documents, small comparisons, or focused questions. Up to 10 documents can be read without a mandatory ledger. Use **strict audit and handoff** for batch audits, recordkeeping, resuming across sessions, or handing evidence to another skill. Use the six-column technical findings table, checkpoints, or Schema 1 evidence handoff format as needed. Design invalidity decisions use case records.
+2. **Check the size of the authorized set.** In either mode, pause above **10 authorized candidate source documents** or **300 known physical PDF pages**. Present a preview of the file list, titles, and patent application clues. Wait for confirmation of scope, depth, and batching. Record unconfirmed page counts as unknown and exclude them from the known-page total. Proceed directly only with an explicit instruction to read the entire set or when actually resuming from an existing inventory.
+3. **Read each document and verify findings.** In either mode, read each document and check its source version and representative figures as needed. Check original pages when a finding depends on tables or formulas. Session isolation depends on host capabilities and authorization. For design patent invalidity decisions, record the disputed issues, each party's arguments and challenges to evidence, evidence combinations, the panel's reasoning, and the figures checked. Confirm the outcome in the **operative part**, where the decision states its result.
+
+[Skill entry point](patent-batch-reader/SKILL.md) · [Tool guide](patent-batch-reader/references/automation.md)
+
+## Install and read your first documents
 
 ### WorkBuddy edition
 
-Open the [WorkBuddy share page](https://www.workbuddy.cn/share/asset?shareCode=HWn4SGpH98LxKEFO18qLQ7&sig=Dq8fPeGmlaHbLFzR) and follow the platform's instructions to add the WorkBuddy edition.
+Open the [WorkBuddy share page](https://www.workbuddy.cn/share/asset?shareCode=HWn4SGpH98LxKEFO18qLQ7&sig=Dq8fPeGmlaHbLFzR) and follow the platform's instructions to add the WorkBuddy package.
 
-## Examples and scope
+### GitHub Release ZIP
 
-The two decisions, identifiers, products, and evidence in the [design invalidity exercise](patent-batch-reader/references/design-invalidity-study.md) are fictional. Use the actual decision and figures when studying a real case. When migrating an existing design case checkpoint to the public edition, recheck the source text, figures, and locations.
+1. Download `patent-batch-reader-v<version>.zip` and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/KrisMiao97/patent-batch-reader/releases).
+2. Compute the ZIP's SHA-256 and compare it with the entry for that file in `SHA256SUMS.txt`. Extract the ZIP and check that `SKILL.md` is at the top level of the `patent-batch-reader/` folder.
+3. Copy the entire `patent-batch-reader/` folder to the skills directory for Codex, Claude, or another host that supports Agent Skills. Follow the host's activation instructions.
 
-The scripts process authorized material and do not call external models or transmit files automatically. Keep source documents, research records, and caches outside the skill directory. The output supports technical research and documentation and does not constitute legal advice.
+Attach documents you are authorized to process and submit your first prompt. In Codex, you can copy this example.
 
-The repository uses the [MIT License](LICENSE).
+```text
+Use $patent-batch-reader to read
+these two PDFs. Explain how each
+design secures the part and compare
+assembly and removal. Cite claims,
+passages, or figures as evidence.
+```
+
+## Further examples and scope
+
+- The two decisions, identifiers, products, and evidence in the [design invalidity exercise](patent-batch-reader/references/design-invalidity-study.md) are fictional. Use the actual decision and figures when studying a real case. When resuming a design case from an existing checkpoint in the public edition, recheck the source text, figure evidence, and locations.
+- The [evaluation cases](patent-batch-reader/examples/eval-cases/README.md) provide sample documents, prompts, and scoring criteria.
+
+The scripts process only authorized material. They do not automatically call external models or transmit files. Keep source documents, research records, and caches outside the skill directory. The output supports technical research and documentation and does not constitute legal advice.
+
+[MIT License](LICENSE)

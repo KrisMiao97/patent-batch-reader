@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="476" viewBox="0 0 1200 476" role="img" aria-labelledby="title desc">
+  <title id="title">Air fryer · From source to finding</title>
+  <desc id="desc">Fictional text-only teaching example. Claim 1 places the filter assembly in the duct without specifying an outlet or a clip. Claim 2 depends on claim 1 and adds clip fastening. Neither claim specifies the outlet. Embodiment 2 specifies the outlet and clip, and embodiment 3 only describes a switch to screws. Reduced oil fumes are an applicant assertion with no test data in the example.</desc>
+  <rect x="1" y="1" width="1198" height="474" rx="16" fill="#FBF8F3" stroke="#DDD3C2" stroke-width="2"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <text x="56" y="97" font-size="44" font-weight="750">Air fryer · From source to finding</text>
+    <text x="58" y="130" font-size="21" font-weight="600" fill="#5C5349">Fictional text-only example · <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19">examples/air-fryer/</tspan></text>
+  </g>
+  <g id="evidence-register" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <rect x="56" y="148" width="1088" height="279" rx="10" fill="#FBF8F3" stroke="#6B5F52" stroke-width="2"/>
+    <rect x="57" y="149" width="1086" height="35" rx="8" fill="#F3EDE2"/>
+    <path d="M56 184h1088m-1088 47h1088m-1088 46h1088m-1088 46h1088m-1088 46h1088" fill="none" stroke="#6B5F52"/>
+    <g font-size="19" font-weight="700" fill="#5C5349">
+      <text x="78" y="174">Source location and evidence ID</text>
+      <text x="433" y="174">Finding ID and reading</text>
+    </g>
+    <g font-size="22">
+    <g id="claim-one">
+      <text x="78" y="216" font-weight="650">Claim 1</text>
+      <text x="332" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E05</text>
+      <path d="M384 209h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F06</text>
+      <text x="495" y="216">Filter in duct. Outlet and clip unspecified.</text>
+    </g>
+    <g id="claim-two">
+      <text x="78" y="262" font-weight="650">Claim 2 (depends on 1)</text>
+      <text x="332" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E06</text>
+      <path d="M384 255h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F07</text>
+      <text x="495" y="262">Adds clip fastening. Outlet unspecified.</text>
+    </g>
+    <g id="embodiment-two">
+      <text x="78" y="308" font-weight="650">[0021] Embodiment 2</text>
+      <text x="332" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E02</text>
+      <path d="M384 301h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F02</text>
+      <text x="495" y="308">At the duct outlet</text>
+      <path d="M754 289v25" stroke="#1F6558" stroke-width="2"/>
+      <text x="777" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F03</text>
+      <text x="839" y="308">Fastened with a clip</text>
+    </g>
+    <g id="embodiment-three">
+      <text x="78" y="354" font-weight="650">[0024] Embodiment 3</text>
+      <text x="332" y="354" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E07</text>
+      <path d="M384 347h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="354" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F08</text>
+      <text x="495" y="354">Only describes a switch to screws.</text>
+    </g>
+    <g id="applicant-assertion">
+      <text x="78" y="400" font-weight="650">[0023] Applicant</text>
+      <text x="332" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#B23A2A">E04</text>
+      <path d="M384 393h25m-6-6 6 6-6 6" fill="none" stroke="#B23A2A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#B23A2A">F05</text>
+      <text x="495" y="400">Claims fewer oil fumes. No test data.</text>
+    </g>
+    </g>
+  </g>
+</svg>

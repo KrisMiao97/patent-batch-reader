@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="674" viewBox="0 0 1200 674" role="img" aria-labelledby="title desc">
+  <title id="title">选模式，定范围，再逐篇读</title>
+  <desc id="desc">先选默认的标准阅读与对比，或按需留档、使用技术六列事实表、续读检查点和 Schema 1 交接的严格模式。授权候选原件超过 10 份或已知 PDF 物理页合计超过 300 页时，先交预览并等待确认。页数未知如实记录，仅明确授权全读或确按已有清单续读时免停。两种模式共用逐篇初读与原文、代表附图回查。会话隔离依宿主能力与授权。外观无效决定核争点、主张与质证、证据组合及图件，以文末决定主文确认结果。</desc>
+  <rect x="1" y="1" width="1198" height="672" rx="16" fill="#FBF8F3" stroke="#DDD3C2" stroke-width="2"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <text x="56" y="98" font-size="44" font-weight="750">选模式，定范围，再逐篇读</text>
+    <g id="reading-modes">
+      <rect x="56" y="128" width="520" height="140" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
+      <rect x="624" y="128" width="520" height="140" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
+      <text x="78" y="169" font-size="36" font-weight="700">标准阅读与对比</text>
+      <rect x="469" y="144" width="87" height="30" rx="8" fill="#1F6558"/>
+      <text x="512.5" y="166" text-anchor="middle" font-size="19" font-weight="700" fill="#FBF8F3">默认</text>
+      <text x="646" y="169" font-size="36" font-weight="700">严格审计与交接</text>
+      <text x="78" y="206" font-size="22">
+        <tspan x="78">单篇、双篇、小批对比或专题问答</tspan>
+        <tspan x="78" dy="32">十份以内无须强制建台账</tspan>
+      </text>
+      <text x="646" y="206" font-size="22">
+        <tspan x="646">批量审计、留档、跨轮续读或跨 Skill 交接</tspan>
+        <tspan x="646" dy="32">按需用技术六列表、检查点与 Schema 1 交接</tspan>
+      </text>
+    </g>
+    <path d="M316 268v15h568v-15 M600 283v17m-7-7 7 7 7-7" fill="none" stroke="#1F6558" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="scope-check">
+      <rect x="56" y="302" width="1088" height="161" rx="10" fill="#FBF8F3" stroke="#B23A2A" stroke-width="2"/>
+      <text x="78" y="345" font-size="36" font-weight="700">共用规模门禁</text>
+      <text x="1120" y="343" text-anchor="end" font-size="23" font-weight="750" fill="#B23A2A">&gt; 10 份原件　或　&gt; 300 已知 PDF 物理页</text>
+      <text x="78" y="381" font-size="22">
+        <tspan x="78">只统计授权候选原件。先交目录、标题与申请线索预览。</tspan>
+        <tspan x="78" dy="32">等确认范围和分批。页数无法确认时记“未知”。</tspan>
+        <tspan x="78" dy="32">仅明确授权直接全读，或确按已有清单续读时免停。</tspan>
+      </text>
+    </g>
+    <path d="M600 463v29m-7-7 7 7 7-7" fill="none" stroke="#1F6558" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="source-review">
+      <rect x="56" y="494" width="1088" height="131" rx="10" fill="#F3EDE2" stroke="#1F6558" stroke-width="2"/>
+      <text x="78" y="536" font-size="36" font-weight="700">逐篇阅读与回查</text>
+      <path d="M600 554v57" stroke="#1F6558" stroke-width="2"/>
+      <text x="78" y="572" font-size="22">
+        <tspan x="78">按需回查原文和代表附图。</tspan>
+        <tspan x="78" dy="32">会话隔离按宿主能力与授权执行。</tspan>
+      </text>
+      <text x="627" y="572" font-size="22">
+        <tspan x="627">外观无效｜争点、主张质证、证据组合与图件</tspan>
+        <tspan x="627" dy="32">以文末决定主文确认结果。</tspan>
+      </text>
+    </g>
+  </g>
+</svg>

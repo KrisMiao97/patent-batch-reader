@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="476" viewBox="0 0 1200 476" role="img" aria-labelledby="title desc">
+  <title id="title">空气炸锅｜从原文定位到事实</title>
+  <desc id="desc">虚构纯文字教学样例。权 1 写通道内的过滤组件，未限定出口端或卡扣。权 2 引用权 1，并增加卡扣固定，仍未写出口端。第二实施例写出口端与卡扣，第三实施例仅交代改用螺钉。减少油烟仅属申请人声称，样例全文无测试数据。</desc>
+  <rect x="1" y="1" width="1198" height="474" rx="16" fill="#FBF8F3" stroke="#DDD3C2" stroke-width="2"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <text x="56" y="97" font-size="44" font-weight="750">空气炸锅｜从原文定位到事实</text>
+    <text x="58" y="134" font-size="21" font-weight="600" fill="#5C5349">虚构纯文字教学样例 · <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19">examples/air-fryer/</tspan></text>
+  </g>
+  <g id="evidence-register" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" fill="#221D18">
+    <rect x="56" y="148" width="1088" height="279" rx="10" fill="#FBF8F3" stroke="#6B5F52" stroke-width="2"/>
+    <rect x="57" y="149" width="1086" height="35" rx="8" fill="#F3EDE2"/>
+    <path d="M56 184h1088m-1088 47h1088m-1088 46h1088m-1088 46h1088m-1088 46h1088" fill="none" stroke="#6B5F52"/>
+    <g font-size="19" font-weight="700" fill="#5C5349">
+      <text x="78" y="174">原文位置与证据编号</text>
+      <text x="433" y="174">事实编号与读到的内容</text>
+    </g>
+    <g font-size="22">
+    <g id="claim-one">
+      <text x="78" y="216" font-weight="650">权 1</text>
+      <text x="332" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E05</text>
+      <path d="M384 209h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F06</text>
+      <text x="495" y="216">通道内的过滤组件。未限定出口端或卡扣。</text>
+    </g>
+    <g id="claim-two">
+      <text x="78" y="262" font-weight="650">权 2（引用权 1）</text>
+      <text x="332" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E06</text>
+      <path d="M384 255h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F07</text>
+      <text x="495" y="262">增加卡扣固定。仍未写出口端。</text>
+    </g>
+    <g id="embodiment-two">
+      <text x="78" y="308" font-weight="650">[0021] 第二实施例</text>
+      <text x="332" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E02</text>
+      <path d="M384 301h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F02</text>
+      <text x="495" y="308">位于通道出口端</text>
+      <path d="M754 289v25" stroke="#1F6558" stroke-width="2"/>
+      <text x="777" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F03</text>
+      <text x="839" y="308">卡扣固定</text>
+    </g>
+    <g id="embodiment-three">
+      <text x="78" y="354" font-weight="650">[0024] 第三实施例</text>
+      <text x="332" y="354" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">E07</text>
+      <path d="M384 347h25m-6-6 6 6-6 6" fill="none" stroke="#1F6558" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="354" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#1F6558">F08</text>
+      <text x="495" y="354">仅交代改用螺钉连接。</text>
+    </g>
+    <g id="applicant-assertion">
+      <text x="78" y="400" font-weight="650">[0023] 申请人声称</text>
+      <text x="332" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#B23A2A">E04</text>
+      <path d="M384 393h25m-6-6 6 6-6 6" fill="none" stroke="#B23A2A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="433" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-weight="700" fill="#B23A2A">F05</text>
+      <text x="495" y="400">声称可减少油烟。全文无测试数据。</text>
+    </g>
+    </g>
+  </g>
+</svg>
