@@ -1,0 +1,49 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install lint and test dependencies
+        run: |
+          python -m pip install ruff==0.17.7 pypdf==6.21.4 pypdfium2==5.13.0 pymupdf==2.2
+          npm install --prefix "$RUNNER_TEMP/ci-node" --no-save --ignore-scripts --no-audit --no-fund marked@17.0.5
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
+      - name: Check Python
+        run: |
+          ruff check --select E9,F63,F7,F82 patent-batch-reader
+          python -B .github/scripts/check_ruff_incremental.py
+
+      - name: Run regression tests with real PDF backends
+        run: |
+          export PATENT_READER_MARKED_MODULE="$RUNNER_TEMP/ci-node/node_modules/marked"
+          PYTHONPATH=patent-batch-reader/scripts python -B -c '
+          import materials
+          for backend in materials.PREFLIGHT_BACKENDS:
+              materials.select_preflight_backend(backend)
+          for backend in materials.RENDER_BACKENDS:
+              materials.select_render_backend(backend)
+          '
+          python -B -m unittest discover -s patent-batch-reader/tests -p "test_*.py" -v
