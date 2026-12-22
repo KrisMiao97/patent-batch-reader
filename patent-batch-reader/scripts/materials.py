@@ -1,5 +1,5 @@
 """Local PDF/DOCX/text extraction, candidate preflight flags and verified cache."""
-from contextlib import closing, contextmanager, nullcontext
+import csv
 import errno
 import hashlib
 import importlib
@@ -8,20 +8,32 @@ import io
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
-from typing import NamedTuple
 import re
 import shutil
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
-from xml.parsers import expat
 import zipfile
 import zlib
+from contextlib import closing, contextmanager, nullcontext
+from html import unescape
+from html.parser import HTMLParser
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
+from urllib.parse import unquote
+from xml.parsers import expat
 
-from workflow_v2 import (canonical, digest_bytes, ensure_outside_skill_dir, fingerprint,
-                         is_reparse, read_json, reject_reparse_ancestors)
+from workflow_v2 import (
+    canonical,
+    digest_bytes,
+    ensure_outside_skill_dir,
+    fingerprint,
+    is_reparse,
+    read_json,
+    reject_reparse_ancestors,
+)
 
 ENGINE = "reader-materials-2.1"
 MAX_BYTES = 128 * 1024 * 1024
@@ -2250,3 +2262,1064 @@ def render_pages(source, spec, cache_dir, dpi=150, backend="auto", max_pages=20)
         raise ValueError(f"{name} 无法读取或渲染 PDF：{exc}") from exc
     return {**meta, "kind": "rendered_pdf_pages", "source": str(source),
             "cache_hit": hit, "cache_directory": str(target), "manifest_path": str(target / "manifest.json")}
+
+
+# Batch parsing is separate from the traditional document cache and extraction.
+BATCH_EXTENSIONS = frozenset({".csv", ".tsv", ".xlsx", ".xls", ".json", ".xml", ".html", ".htm"})
+MAX_BATCH_BYTES = MAX_BYTES
+MAX_BATCH_RECORDS = 10_000
+MAX_BATCH_XML_NODES = 1_000_000
+MAX_BATCH_COLUMNS = 16_384
+MAX_BATCH_ROWS = 1_048_576
+XLSX_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+XLSX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+XLSX_PACKAGE_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+XLSX_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
+BATCH_HEADERS = {
+    "publication": ("publication", "publication number", "publication no", "patent number", "公开(公告)号",
+                    "公开公告号", "公开号", "公告号", "专利公开号", "文献号"),
+    "version": ("version", "publication version", "kind code", "publication kind", "publication kind code", "版本", "版本号",
+                "公开版本", "公开号版本", "公开(公告)版本", "公开公告版本", "文献版本", "文献种类代码",
+                "公开种类代码", "公开(公告)种类代码", "公开号种类代码", "种类代码"),
+    "title": ("title", "invention title", "patent title", "标题", "名称", "发明名称", "专利名称"),
+    "claims": ("claims", "claim text", "权利要求", "权利要求书"),
+    "description": ("description", "specification", "说明书", "说明书正文"),
+    "abstract": ("abstract", "摘要"),
+}
+BATCH_ID = re.compile(r"([A-Z]{2})[ \-]*([0-9]+(?:[ ./\-][0-9]+)*)(?:[ \-]*([A-Z][0-9]?))?", re.ASCII)
+BATCH_VERSION = re.compile(r"[A-Z][0-9]?", re.ASCII)
+BATCH_TECH_KIND = re.compile(r"[ABCTUY][0-9]?", re.ASCII)
+BATCH_DESIGN_KIND = re.compile(r"[SD][0-9]?", re.ASCII)
+BATCH_PREVIEW_FIELDS = frozenset({"publication", "title", "version"})
+BATCH_CONTAINER_NAMES = frozenset({"data", "collection", "items", "records", "patents", "documents",
+                                  "patentdocuments", "results"})
+BATCH_COUNTRIES = frozenset({"AT", "AU", "BE", "BR", "CA", "CH", "CN", "DE", "DK", "EA", "EP", "ES",
+                            "FI", "FR", "GB", "HK", "HU", "IE", "IL", "IN", "IT", "JP", "KR", "LU",
+                            "MX", "NL", "NO", "NZ", "PL", "PT", "RU", "SE", "SG", "TW", "US", "WO", "ZA"})
+
+
+def batch_header_key(value):
+    return re.sub(r"[\s_-]+", "", unicodedata.normalize("NFKC", value).casefold())
+
+
+BATCH_HEADER_FIELDS = {batch_header_key(alias): field for field, aliases in BATCH_HEADERS.items() for alias in aliases}
+
+
+def batch_identity(publication):
+    # US design publications have a D prefix in the numeric part.
+    if match := re.fullmatch(r"US[ \-]*D[0-9]+[ \-]*(S[0-9]?)?", publication.upper(), re.ASCII):
+        return "design", match[1] or ""
+    match = BATCH_ID.fullmatch(publication.upper())
+    if not match or match[1] not in BATCH_COUNTRIES:
+        return "unknown", ""
+    country, _, version = match.groups(default="")
+    if (country == "CN" and BATCH_DESIGN_KIND.fullmatch(version)) or (
+        country in {"EP", "JP", "KR", "TW"} and version == "S"
+    ):
+        return "design", version
+    if BATCH_TECH_KIND.fullmatch(version) or (country in {"HK", "WO"} and not version):
+        return "technical", version
+    return "unknown", version
+
+
+class BatchMappingError(ValueError):
+    """A table's document rows cannot be identified from its header."""
+
+
+def batch_fields(keys, where, *, require_identity):
+    fields = {}
+    for column, label in keys.items():
+        field = BATCH_HEADER_FIELDS.get(batch_header_key(label)) if isinstance(label, str) else None
+        if field:
+            if field in fields:
+                raise BatchMappingError(f"{where} 表头或字段映射重复：{field}")
+            fields[field] = column
+    if require_identity and not {"publication", "title"} <= fields.keys():
+        raise BatchMappingError(f"{where} 缺少公开(公告)号或标题字段，需要明确映射")
+    return fields
+
+
+class BatchRowProblem(NamedTuple):
+    sheet: str
+    row: int  # Zero marks an unmapped group whose document rows cannot be counted.
+    detail: str
+    count_known: bool = True
+
+
+class BatchRowsError(ValueError):
+    def __init__(self, partial_rows: list[dict], problems: list[BatchRowProblem], *, sheet_order: list[str] | None = None):
+        super().__init__(problems[0].detail)
+        self.partial_rows = partial_rows
+        self.row_issues = [{"sheet": issue.sheet, "row": issue.row, "detail": issue.detail} for issue in problems]
+        self.count_known = all(issue.count_known for issue in problems)
+        self.sheet_order = sheet_order or []
+
+
+def check_batch_version(value, expected, where):
+    version = unicodedata.normalize("NFKC", value).strip().upper()
+    if not version:
+        return
+    if not BATCH_VERSION.fullmatch(version):
+        raise ValueError(f"{where} 的显式版本不是有效的文献种类代码")
+    if expected is not None and version != expected:
+        raise ValueError(f"{where} 的显式版本与公开号后缀矛盾")
+
+
+def batch_record(values, columns, sheet, row, preview):
+    where = f"{sheet} 第 {row} 行"
+    text = {}
+    for field, value in values.items():
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise ValueError(f"{where} 的 {field} 必须为文字或空值")  # noqa: TRY004
+        if "\0" in value:
+            raise ValueError(f"{where} 的 {field} 含无效空字符")
+        # JSON can decode an isolated escaped surrogate that cannot be exported as UTF-8.
+        if re.search(r"[\ud800-\udfff]", value):
+            raise ValueError(f"{where} 的 {field} 含无效 Unicode 代理码")
+        if not preview or field in BATCH_PREVIEW_FIELDS:
+            text[field] = value
+    publication = text.get("publication", "").strip()
+    title = text.get("title", "").strip()
+    kind, version = batch_identity(publication)
+    check_batch_version(text.get("version", ""), version, where)
+    warnings = []
+    if kind == "unknown":
+        warnings.append("公开号缺失或无法确定文献类别")
+    if not title:
+        warnings.append("标题缺失")
+    record = {"publication": publication, "title": title, "sheet": sheet, "row": row, "kind": kind,
+              "version": version, "columns": columns, "warnings": warnings}
+    if not preview:
+        claims = text.get("claims", "")
+        description = text.get("description", "")
+        record.update(claims=claims, description=description)
+        if "abstract" in text:
+            record["abstract"] = text["abstract"]
+        if kind != "design":
+            for label, value in (("权利要求", claims), ("说明书", description)):
+                if value.strip() in {"", "-", "--", "—", "–"}:
+                    warnings.append(f"{label}缺失或只有占位符")
+            ending = description.rstrip()
+            if kind == "technical" and ending not in {"", "-", "--", "—", "–"} and not ending.endswith(("。", ".")):
+                warnings.append("说明书末尾不是中英文句号，疑似截断，需回查原件")
+    return record
+
+
+def batch_column(index):
+    label = ""
+    while index:
+        index, digit = divmod(index - 1, 26)
+        label = chr(ord("A") + digit) + label
+    return label
+
+
+def batch_table(rows, sheet, preview, *, read_cells=None):
+    columns, header_columns, empty_rows = None, set(), []
+    for item in rows:
+        if read_cells is not None and not isinstance(item, BatchRowProblem):
+            number, raw_cells = item
+            try:
+                item = number, read_cells(raw_cells, number, columns)
+            except ValueError as exc:
+                item = BatchRowProblem(sheet, number, str(exc))
+        if not isinstance(item, BatchRowProblem):
+            number, cells = item
+            if all(value is None or (isinstance(value, str) and not value.strip()) for value in cells.values()):
+                # Trailing blank rows are legal. Bound the pending rows until a later row proves a gap.
+                if columns is not None and len(empty_rows) <= MAX_BATCH_RECORDS:
+                    empty_rows.append(number)
+                continue
+            if columns is None:
+                columns = batch_fields(cells, f"{sheet} 第 {number} 行", require_identity=True)
+                header_columns = set(cells)
+                continue
+        elif columns is None:
+            raise BatchMappingError(item.detail)
+        for empty_row in empty_rows:
+            yield BatchRowProblem(sheet, empty_row, f"{sheet} 第 {empty_row} 行为空，后续仍有文献行")
+        empty_rows.clear()
+        if isinstance(item, BatchRowProblem):
+            yield item
+            continue
+        number, cells = item
+        try:
+            if any(value not in (None, "") and key not in header_columns for key, value in cells.items()):
+                raise ValueError(f"{sheet} 第 {number} 行含表头范围之外的值")
+            values = {field: cells.get(column) for field, column in columns.items()
+                      if read_cells is None or not preview or field in BATCH_PREVIEW_FIELDS}
+            yield batch_record(values, columns.copy(), sheet, number, preview)
+        except ValueError as exc:
+            yield BatchRowProblem(sheet, number, str(exc))
+    if columns is None:
+        raise BatchMappingError(f"{sheet} 没有可识别表头")
+
+
+def spreadsheet_table(rows, sheet, preview, *, read_cells=None):
+    rows = iter(rows)
+    try:
+        yield from batch_table(rows, sheet, preview, read_cells=read_cells)
+    except BatchMappingError as exc:
+        # Keep validating worksheet structure even when its document rows cannot be mapped.
+        for _ in rows:
+            pass
+        yield BatchRowProblem(sheet, 0, str(exc), False)
+
+
+def delimited_batch(raw, sep, preview):
+    sheet = "CSV" if sep == "," else "TSV"
+
+    def rows():
+        reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), delimiter=sep, strict=True)
+        while True:
+            number = reader.line_num + 1
+            try:
+                cells = next(reader)
+            except StopIteration:
+                return
+            except csv.Error as exc:
+                # A malformed quoted record can consume later physical lines.
+                yield BatchRowProblem(sheet, number, f"{sheet} 第 {number} 行分隔文本无效：{exc}", False)
+                return
+            try:
+                length_check(len(cells), MAX_BATCH_COLUMNS, f"{sheet} 第 {number} 行列数")
+                if any(cell.lstrip().startswith("=") or "\0" in cell for cell in cells):
+                    raise ValueError(f"{sheet} 第 {number} 行含公式或无效空字符")
+                yield number, {batch_column(i): value for i, value in enumerate(cells, 1)}
+            except ValueError as exc:
+                yield BatchRowProblem(sheet, number, str(exc))
+
+    return batch_table(rows(), sheet, preview)
+
+
+class BatchXmlBuilder(ET.TreeBuilder):
+    def __init__(self):
+        super().__init__()
+        self.depth = self.nodes = 0
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.nodes += 1
+        length_check(self.depth, 128, "批量 XML 深度")
+        length_check(self.nodes, MAX_BATCH_XML_NODES, "批量 XML 元素数")
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+    def doctype(self, name, pubid, system):
+        raise ValueError("批量 XML 不支持 DTD 或外部实体")
+
+
+def batch_xml(raw):
+    return ET.fromstring(raw, parser=ET.XMLParser(target=BatchXmlBuilder()))
+
+
+def xlsx_relationships(package, part=""):
+    if part:
+        source = PurePosixPath(part)
+        rels = str(source.parent / "_rels" / (source.name + ".rels"))
+    else:
+        source, rels = PurePosixPath(), "_rels/.rels"
+    root = xlsx_part(package, rels, XLSX_PACKAGE_REL + "Relationships")
+    result = {}
+    for elem in root:
+        key, kind, target = (elem.get(name, "") for name in ("Id", "Type", "Target"))
+        if elem.tag != XLSX_PACKAGE_REL + "Relationship" or not key or key in result or not kind:
+            raise ValueError("XLSX 关系条目缺失或重复")
+        if elem.get("TargetMode", "Internal") != "Internal":
+            raise ValueError("XLSX 含外部链接")
+        parts = target.removeprefix("/").split("/")
+        if (unsafe_docx_name(target) or re.search(r"[?#]", target)
+                or any(bit in {"", ".", ".."} for bit in parts)):
+            raise ValueError("XLSX 关系条目的路径无效或含目录穿越")
+        resolved = target.removeprefix("/") if target.startswith("/") else str(source.parent.joinpath(*parts))
+        if resolved not in package.members:
+            raise ValueError("XLSX 关系指向不存在的包内成员")
+        result[key] = kind, resolved
+    return result
+
+
+def xlsx_part(package, part, tag):
+    if part not in package.members:
+        raise ValueError(f"XLSX 结构缺少 {part}")
+    node = batch_xml(b"".join(package.chunks(part, MAX_BATCH_BYTES)))
+    if node.tag != tag:
+        raise ValueError("XLSX 部件类型与声明不符")
+    return node
+
+
+def xlsx_relation_by_type(relationships, kind, *, optional=False):
+    matches = [target for rel, target in relationships.values() if rel == XLSX_REL + "/" + kind]
+    if not matches and optional:
+        return None
+    if len(matches) != 1:
+        raise ValueError(f"XLSX 缺少或重复 {kind} 关系")
+    return matches[0]
+
+
+def xlsx_text(text):
+    # Decode once so an escaped underscore can introduce a literal _xHHHH_ sequence.
+    decoded = XLSX_ESCAPE.sub(lambda match: chr(int(match[1], 16)), text)
+    if re.search(r"[\ud800-\udfff]", decoded):
+        # Each escape denotes a UTF-16 code unit. Leave unmatched surrogates for row validation.
+        return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+    return decoded
+
+
+def xlsx_text_nodes(elem):
+    plain = elem.findall(XLSX_MAIN + "t")
+    if len(plain) > 1:
+        raise ValueError("XLSX 字符串含多个直接文字节点")
+    yield from plain
+    for run in elem.findall(XLSX_MAIN + "r"):
+        text = run.find(XLSX_MAIN + "t")
+        if text is None:
+            raise ValueError("XLSX 富文本片段缺少内容")
+        yield text
+
+
+def xlsx_string(elem):
+    return "".join(xlsx_text(node.text or "") for node in xlsx_text_nodes(elem))
+
+
+def xlsx_cell_content(cell, strings, where):
+    if cell.find(XLSX_MAIN + "f") is not None:
+        raise ValueError(f"{where} 含公式，不能采用缓存值")
+    values = cell.findall(XLSX_MAIN + "v")
+    inline = cell.findall(XLSX_MAIN + "is")
+    if len(values) > 1 or len(inline) > 1 or (values and inline):
+        raise ValueError(f"{where} 的 XLSX 单元格含重复值")
+    kind = cell.get("t", "n")
+    if inline or kind == "inlineStr":
+        if kind != "inlineStr" or values:
+            raise ValueError(f"{where} 的 XLSX 单元格值与类型不符")
+        return inline[0] if inline else None
+    if kind == "str":
+        return values[0] if values else None
+    value = values[0].text if values else None
+    if not value:
+        return None
+    if kind == "s":
+        if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) >= len(strings):
+            raise ValueError(f"{where} 的共享字符串下标无效")
+        return strings[int(value)]
+    if kind in {"n", "d", "b"}:
+        # Non-text metadata may define a nonempty row, but cannot become patent text.
+        return False
+    raise ValueError(f"{where} 含错误值或未知单元格类型")
+
+
+def xlsx_value(content):
+    if not isinstance(content, ET.Element):
+        return content
+    if content.tag == XLSX_MAIN + "v":
+        return xlsx_text(content.text or "")
+    return xlsx_string(content)
+
+
+def xlsx_text_presence(content):
+    # Test raw XML blankness without decoding, copying, or retaining skipped cell values.
+    if not isinstance(content, ET.Element):
+        return content
+    nodes = (content,) if content.tag == XLSX_MAIN + "v" else xlsx_text_nodes(content)
+    presence = None
+    for node in nodes:
+        if node.text and presence is not False:
+            presence = " " if node.text.isspace() else False
+    return presence
+
+
+def xlsx_row_cells(row, strings, name, number, selected_columns):
+    cells = {}
+    last_column = 0
+    for cell in row:
+        address = cell.get("r", "")
+        where = f"{name} {address or f'第 {number} 行'}"
+        if cell.tag != XLSX_MAIN + "c":
+            raise ValueError(f"{where} 的 XLSX 单元格结构无效")
+        index = last_column + 1
+        if address:
+            match = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", address)
+            if not match or int(match[2]) != number:
+                raise ValueError(f"{where} 的 XLSX 单元格坐标无效")
+            index = 0
+            for letter in match[1]:
+                index = index * 26 + ord(letter) - ord("A") + 1
+        if not last_column < index <= MAX_BATCH_COLUMNS:
+            raise ValueError(f"{where} 的 XLSX 列重复、逆序或越界")
+        column = batch_column(index)
+        content = xlsx_cell_content(cell, strings, where)
+        if selected_columns is None or column in selected_columns:
+            cells[column] = xlsx_value(content)
+        else:
+            cells[column] = xlsx_text_presence(content)
+        last_column = index
+    return cells
+
+
+def xlsx_rows(sheet, name):
+    sections = sheet.findall(XLSX_MAIN + "sheetData")
+    if len(sections) != 1:
+        raise ValueError(f"{name} 的 XLSX 行区缺失或重复")
+    if sheet.find(XLSX_MAIN + "mergeCells/" + XLSX_MAIN + "mergeCell") is not None:
+        yield BatchRowProblem(name, 0, f"{name} 含合并单元格，需要明确映射", False)
+    last_row = 0
+    for row in sections[0]:
+        raw_number = row.get("r", str(last_row + 1))
+        if row.tag != XLSX_MAIN + "row" or not re.fullmatch(r"[1-9][0-9]{0,6}", raw_number):
+            raise ValueError(f"{name} 的 XLSX 行号无效")
+        number = int(raw_number)
+        if not last_row < number <= MAX_BATCH_ROWS:
+            raise ValueError(f"{name} 的 XLSX 行号重复、逆序或越界")
+        if last_row and number > last_row + 1:
+            yield last_row + 1, None
+        yield number, row
+        last_row = number
+
+
+def xlsx_table(sheet, strings, name, preview):
+    def read_cells(row, number, fields):
+        if row is None:
+            return {}
+        selected = None
+        if preview and fields is not None:
+            selected = {column for field, column in fields.items() if field in BATCH_PREVIEW_FIELDS}
+        return xlsx_row_cells(row, strings, name, number, selected)
+
+    yield from spreadsheet_table(xlsx_rows(sheet, name), name, preview, read_cells=read_cells)
+
+
+def xlsx_batch(raw, preview, sheet_order):
+    try:
+        boundary = check_docx_directory(raw)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            package = DocxPackage(raw, archive, boundary)
+            if any(
+                re.search(r"vba|macro|externallink|activex|embeddings|connections", name, re.IGNORECASE)
+                for name in package.members
+            ):
+                raise ValueError("XLSX 含宏、外部链接或嵌入对象")
+            content_types = xlsx_part(
+                package, "[Content_Types].xml", "{http://schemas.openxmlformats.org/package/2006/content-types}Types"
+            )
+            if any(re.search(r"macro|vba|externalLink|oleObject|activeX", entry.get("ContentType", ""), re.IGNORECASE)
+                   for entry in content_types):
+                raise ValueError("XLSX 声明宏、外部链接或嵌入对象")
+            root_rels = xlsx_relationships(package)
+            workbook_path = xlsx_relation_by_type(root_rels, "officeDocument")
+            assert workbook_path is not None  # required relationship
+            relations = {}
+            for name in package.members:
+                if name == "_rels/.rels" or not name.endswith(".rels"):
+                    continue
+                path = PurePosixPath(name)
+                if path.parent.name != "_rels":
+                    raise ValueError("XLSX 关系部件位置无效")
+                source = str(path.parent.parent / path.name.removesuffix(".rels"))
+                if source not in package.members:
+                    raise ValueError("XLSX 关系部件缺少对应源")
+                relations[source] = xlsx_relationships(package, source)
+            workbook = xlsx_part(package, workbook_path, XLSX_MAIN + "workbook")
+            if workbook.find(XLSX_MAIN + "externalReferences") is not None:
+                raise ValueError("XLSX 工作簿含外部引用")
+            workbook_rels = relations.get(workbook_path, {})
+            shared = xlsx_relation_by_type(workbook_rels, "sharedStrings", optional=True)
+            shared_nodes = ([] if shared is None else
+                            xlsx_part(package, shared, XLSX_MAIN + "sst").findall(XLSX_MAIN + "si"))
+            strings = shared_nodes if preview else [xlsx_string(elem) for elem in shared_nodes]
+            sheet_groups = workbook.findall(XLSX_MAIN + "sheets")
+            if len(sheet_groups) != 1 or not len(sheet_groups[0]):
+                raise ValueError("XLSX 没有工作表")
+            seen_names, seen_parts = set(), set()
+            for entry in sheet_groups[0]:
+                sheet_name, key = entry.get("name", ""), entry.get(f"{{{XLSX_REL}}}id", "")
+                rel_type, sheet_path = workbook_rels.get(key, ("", ""))
+                if (entry.tag != XLSX_MAIN + "sheet" or not sheet_name.strip()
+                        or sheet_name.casefold() in seen_names or sheet_path in seen_parts
+                        or rel_type != XLSX_REL + "/worksheet"):
+                    raise ValueError("XLSX 有未映射、重复或不受支持的工作表")
+                seen_names.add(sheet_name.casefold())
+                seen_parts.add(sheet_path)
+                sheet = xlsx_part(package, sheet_path, XLSX_MAIN + "worksheet")
+                sheet_order.append(sheet_name)
+                yield from xlsx_table(sheet, strings, sheet_name, preview)
+    except ValueError as exc:
+        # The bounded ZIP reader is shared with DOCX; report this input's format.
+        raise ValueError(str(exc).replace("DOCX", "XLSX")) from exc
+
+
+def guard_biff8(stream):
+    """Accept a plain BIFF8 workbook and worksheet records before calling xlrd."""
+    offset = 0
+    inside = False
+    substreams = 0
+    while offset < len(stream):
+        if not inside and stream[offset:offset + 4] == b"\x00" * 4 and not any(memoryview(stream)[offset:]):
+            break
+        if offset + 4 > len(stream):
+            raise ValueError("XLS BIFF8 记录头不完整")
+        opcode, size = struct.unpack_from("<HH", stream, offset)
+        offset += 4
+        chunk = stream[offset:offset + size]
+        offset += size
+        if len(chunk) != size:
+            raise ValueError("XLS BIFF8 记录不完整")
+        if opcode == 0x0809:  # BOF
+            if (inside or size < 4 or struct.unpack_from("<HH", chunk)
+                    != (0x0600, 0x0010 if substreams else 0x0005)):
+                raise ValueError("XLS 只支持普通 BIFF8 工作簿及工作表")
+            inside = True
+            substreams += 1
+        elif opcode == 0x000A and inside and size == 0:  # EOF
+            inside = False
+        elif not inside or opcode in {
+            0x0006, 0x0206, 0x0406, 0x0221, 0x04BC,  # formula, array and shared formula
+            0x0018, 0x0023, 0x01B8, 0x01BA, 0x002F,  # name, external name, hyperlink and encryption
+        } or (opcode == 0x01AE and (size != 4 or chunk[2:] != b"\x01\x04")):  # foreign SUPBOOK
+            raise ValueError("XLS 含公式、名称、外部链接、加密或无效记录")
+    if inside or substreams < 2:
+        raise ValueError("XLS BIFF8 缺少完整工作簿或工作表")
+
+
+def xls_batch(raw, preview, sheet_order):
+    try:
+        xlrd = importlib.import_module("xlrd")
+        compdoc = importlib.import_module("xlrd.compdoc")
+    except ImportError as exc:
+        raise ValueError("XLS 需要已安装的只读 xlrd 适配器，也可另存为 XLSX") from exc
+    if not raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        raise ValueError("XLS 仅支持 OLE 容器内的普通 BIFF8 工作簿")
+    diagnostics = io.StringIO()
+    try:
+        pkg = compdoc.CompDoc(raw, logfile=diagnostics)
+        allowed = {"Workbook", "Book", "\x05SummaryInformation", "\x05DocumentSummaryInformation"}
+        workbooks = []
+        for entry in pkg.dirlist:
+            if entry.etype == 2 and entry.name in allowed:
+                if entry.name in {"Workbook", "Book"}:
+                    workbooks.append(entry.name)
+            elif entry.etype not in {0, 5}:
+                raise ValueError("XLS 含不受支持的 OLE 子存储、宏或对象")
+        if len(workbooks) != 1:
+            raise ValueError("XLS 工作簿流缺失或重复")
+        stream = pkg.get_named_stream(workbooks[0])
+        if stream is None:
+            raise ValueError("XLS 工作簿流缺失")
+        guard_biff8(stream)
+        # Preserve each row's actual width rather than padding headers to the widest data row.
+        book = xlrd.open_workbook(file_contents=raw, on_demand=True, logfile=diagnostics, ragged_rows=True)
+        try:
+            for index in range(book.nsheets):
+                sheet = book.sheet_by_index(index)
+                length_check(sheet.ncols, MAX_BATCH_COLUMNS, "XLS 列数")
+                length_check(sheet.nrows, MAX_BATCH_ROWS, "XLS 行数")
+                rows = ((number + 1, {batch_column(col + 1): value
+                                       for col, value in enumerate(sheet.row_values(number))})
+                        for number in range(sheet.nrows))
+                sheet_order.append(sheet.name)
+                yield from spreadsheet_table(rows, sheet.name, preview)
+        finally:
+            book.release_resources()
+    except (xlrd.XLRDError, compdoc.CompDocError, UnicodeError, IndexError, struct.error, AssertionError) as exc:
+        raise ValueError("XLS 工作簿损坏或不受支持") from exc
+
+
+def batch_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("JSON 含重复字段")
+        obj[key] = value
+    return obj
+
+
+def reject_json_constant(value):
+    raise ValueError(f"JSON 不支持非有限数值 {value}")
+
+
+JSON_BATCH_LIST_METADATA = frozenset({"source", "schema", "count", "total"})
+JSON_BATCH_MARKER_ATTRIBUTES = frozenset({"id", "class", "type", "itemtype", "typeof", "itemprop", "property"})
+
+
+def json_has_unmapped_fields(item):
+    # A flat document can carry scalar metadata, but cannot have a second structured scope.
+    for key, value in item.items():
+        marker = batch_marker_local(batch_marker_text(key))
+        if isinstance(value, (dict, list)) or (marker in BATCH_MARKER_NAMES
+                                              and batch_header_key(key) not in BATCH_HEADER_FIELDS):
+            return True
+        if marker in JSON_BATCH_MARKER_ATTRIBUTES and isinstance(value, str) and any(
+            batch_has_qualified_marker(token) for token in value.split()
+        ):
+            return True
+    return False
+
+
+def json_batch(raw, preview):
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=batch_json_object, parse_constant=reject_json_constant)
+    if isinstance(data, dict):
+        containers = data.keys() & {"records", "patents"}
+        if len(containers) > 1:
+            raise ValueError("JSON 有多个文献列表，需要明确映射")
+        if containers:
+            key = next(iter(containers))
+            outside = {name: value for name, value in data.items() if name != key}
+            if any(name not in JSON_BATCH_LIST_METADATA or isinstance(value, (dict, list))
+                   for name, value in outside.items()):
+                yield BatchRowProblem("JSON", 0, "JSON 文献列表外还有归属不明的文献或容器，文献数量待核", False)
+            data = data[key]
+        elif any(batch_header_key(key) in BATCH_HEADER_FIELDS for key in data):
+            data = [data]
+        else:
+            raise ValueError("JSON 顶层不是可识别的文献对象或文献列表，需要明确映射")
+    if not isinstance(data, list) or not data:
+        raise ValueError("JSON 需要明确的文献对象或文献列表")
+    length_check(len(data), MAX_BATCH_RECORDS, "JSON 批量项目数")
+    for row, item in enumerate(data, 1):
+        if (not isinstance(item, dict) or json_has_unmapped_fields(item)
+                or not any(batch_header_key(key) in BATCH_HEADER_FIELDS for key in item)):
+            yield BatchRowProblem("JSON", 0, f"JSON 第 {row} 项不是归属明确的平坦文献，文献数量待核", False)
+            continue
+        try:
+            columns = batch_fields({key: key for key in item}, f"JSON 第 {row} 项", require_identity=False)
+            if not {"publication", "title"} <= columns.keys():
+                raise ValueError(f"JSON 第 {row} 项 缺少公开(公告)号或标题字段，需要明确映射")
+            yield batch_record({field: item[key] for field, key in columns.items()}, columns, "JSON", row, preview)
+        except BatchMappingError as exc:
+            yield BatchRowProblem("JSON", 0, str(exc), False)
+        except ValueError as exc:
+            yield BatchRowProblem("JSON", row, str(exc))
+
+
+def xml_local(elem):
+    return elem.tag.rsplit("}", 1)[-1]
+
+
+def xml_batch_text(elem):
+    # Preserve inline markup text in order and delimit adjacent claims/paragraphs.
+    block_tags = {"claim", "p", "paragraph", "heading", "section", "claim-text"}
+    text = elem.text or ""
+    chunks = [text]
+    for child in elem:
+        block = xml_local(child) in block_tags
+        if block and chunks[-1] and not chunks[-1].endswith(("\n", "\r")):
+            chunks.append("\n")
+        chunks.append(xml_batch_text(child))
+        if block and child.tail and child.tail.strip() and not child.tail.startswith(("\n", "\r")):
+            chunks.append("\n")
+        chunks.append(child.tail or ("\n" if block else ""))
+    if len(chunks) > 1 and chunks[-1] == "\n" and elem[-1].tail is None:
+        chunks.pop()
+    return "".join(chunks)
+
+
+def xml_publication(elem):
+    ids = [child for child in elem if xml_local(child) == "document-id"]
+    if len(ids) > 1:
+        raise BatchMappingError("专利 XML 的公开文献身份不唯一，需要明确映射")
+    if not ids:
+        raise ValueError("专利 XML 的公开文献身份缺失，需要明确映射")
+    parts = {}
+    for child in ids[0]:
+        label = xml_local(child)
+        if label in {"country", "doc-number", "kind"}:
+            if label in parts or len(child):
+                raise ValueError("专利 XML 的公开文献身份字段歧义")
+            parts[label] = (child.text or "").strip()
+    if not parts.get("country") or not parts.get("doc-number"):
+        raise ValueError("专利 XML 缺少出版国或公开号，需要明确映射")
+    publication = parts["country"] + parts["doc-number"]
+    _, version = batch_identity(publication)
+    supplied = parts.get("kind", "")
+    check_batch_version(supplied, version or None, "专利 XML 的 document-id")
+    return publication if version else publication + supplied
+
+
+XML_BATCH_ROW_TAGS = frozenset({"patent", "record", "patent-document", "us-patent-grant", "us-patent-application"})
+XML_BATCH_CONTAINER_TAGS = frozenset({"patents", "records", "patent-documents"})
+XML_BATCH_BIBLIOGRAPHY = frozenset({"bibliographic-data", "us-bibliographic-data-grant",
+                                     "us-bibliographic-data-application"})
+XML_BATCH_INLINE = frozenset({"b", "bold", "em", "i", "italic", "small", "span", "strong", "sub", "sup", "u",
+                               "underline", "br", "claim-ref", "figref", "fig-ref", "xref"})
+XML_BATCH_BODY = XML_BATCH_INLINE | {"p", "paragraph", "heading", "section", "title", "claim", "claim-text",
+                                      "list", "list-item", "ul", "ol", "li"}
+XML_BATCH_REFERENCE_GROUPS = frozenset({"references-cited", "us-references-cited", "citations"})
+XML_BATCH_REFERENCES = frozenset({"citation", "us-citation", "patcit", "nplcit", "patent-citation", "reference",
+                                  "patent-reference", "parent-doc", "child-doc", "related-document",
+                                  "related-publication", "application-reference"})
+XML_BATCH_ID_PARTS = frozenset({"country", "doc-number", "kind", "date", "name"})
+XML_BATCH_ATTRIBUTES = frozenset({"id", "idref", "num", "n", "lang", "style", "class", "align", "list-type",
+                                  "appl-type", "{http://www.w3.org/XML/1998/namespace}lang",
+                                  "{http://www.w3.org/XML/1998/namespace}space"})
+BATCH_PUBLICATION_MARKERS = frozenset({"publicationreference", "documentid", "docnumber"})
+BATCH_MARKER_NAMES = (
+    BATCH_CONTAINER_NAMES | frozenset(BATCH_HEADER_FIELDS) | BATCH_PUBLICATION_MARKERS
+    | frozenset(batch_header_key(tag) for tag in XML_BATCH_ROW_TAGS | XML_BATCH_CONTAINER_TAGS | XML_BATCH_BIBLIOGRAPHY)
+)
+
+
+def batch_marker_text(value):
+    # Decode marker spellings for ambiguity checks only. Field mapping still uses the supported syntax.
+    normalized = unicodedata.normalize("NFKC", unescape(value))
+    return unicodedata.normalize("NFKC", unescape(unquote(normalized)))
+
+
+def batch_marker_local(value):
+    token = value.strip()
+    if token.startswith("[") and token.endswith("]"):
+        token = token[1:-1].strip()
+    local = token.rstrip("/#:").rsplit("}", 1)[-1].rsplit("/", 1)[-1].rsplit("#", 1)[-1].rsplit(":", 1)[-1]
+    return batch_header_key(local.lstrip("@"))
+
+
+def batch_has_qualified_marker(value):
+    key = batch_marker_local(batch_marker_text(value))
+    return key in BATCH_MARKER_NAMES and key != batch_header_key(value)
+
+
+def batch_class_has_document(value):
+    return any(batch_marker_local(token) in BATCH_MARKER_NAMES for token in batch_marker_text(value).split())
+
+
+def xml_batch_attributes_valid(elem):
+    return (elem.attrib.keys() <= XML_BATCH_ATTRIBUTES and not batch_class_has_document(elem.get("class", ""))
+            and not batch_has_qualified_marker(elem.get("id", "")))
+
+
+def xml_children_only(elem):
+    return not (elem.text or "").strip() and all(not (child.tail or "").strip() for child in elem)
+
+
+def xml_document_id_valid(elem):
+    return (xml_batch_attributes_valid(elem) and xml_children_only(elem) and
+            all(xml_local(child) in XML_BATCH_ID_PARTS and not len(child) and xml_batch_attributes_valid(child)
+                for child in elem))
+
+
+def xml_publication_reference_valid(elem):
+    return (xml_batch_attributes_valid(elem) and xml_children_only(elem) and
+            all(xml_local(identity) == "document-id" and xml_document_id_valid(identity) for identity in elem))
+
+
+def xml_reference_valid(elem):
+    if not xml_batch_attributes_valid(elem) or (len(elem) and not xml_children_only(elem)):
+        return False
+    if xml_local(elem) in XML_BATCH_REFERENCE_GROUPS:
+        return xml_children_only(elem) and all(xml_local(child) in XML_BATCH_REFERENCES and xml_reference_valid(child)
+                                               for child in elem)
+    for child in elem:
+        name = xml_local(child)
+        if name in XML_BATCH_REFERENCES:
+            valid = xml_reference_valid(child)
+        elif name == "document-id":
+            valid = xml_document_id_valid(child)
+        elif name == "publication-reference":
+            valid = xml_publication_reference_valid(child)
+        elif (BATCH_HEADER_FIELDS.get(batch_header_key(name)) in {"publication", "title", "version"}
+              or batch_header_key(name) in BATCH_PUBLICATION_MARKERS
+              or name in XML_BATCH_ID_PARTS | {"category", "cited-by", "rel-passage", "othercit"}):
+            valid = xml_text_valid(child, XML_BATCH_INLINE)
+        else:
+            valid = False
+        if not valid:
+            return False
+    return True
+
+
+def xml_text_valid(elem, markup, *, references=False):
+    if not xml_batch_attributes_valid(elem):
+        return False
+    for child in elem:
+        name = xml_local(child)
+        if references and name in XML_BATCH_REFERENCES | XML_BATCH_REFERENCE_GROUPS:
+            if not xml_reference_valid(child):
+                return False
+        elif name not in markup or not xml_text_valid(child, markup, references=references):
+            return False
+    return True
+
+
+def xml_batch_record(item, row, preview):
+    if not xml_batch_attributes_valid(item) or not xml_children_only(item):
+        raise BatchMappingError(f"专利 XML 第 {row} 项文献层含未支持的属性或文字")
+    fields = []
+    for child in item:
+        label = xml_local(child)
+        if label in XML_BATCH_BIBLIOGRAPHY:
+            if not xml_batch_attributes_valid(child) or not xml_children_only(child):
+                raise BatchMappingError(f"专利 XML 第 {row} 项著录层含未支持的属性或文字")
+            fields.extend((field, label + "/" + xml_local(field)) for field in child)
+        else:
+            fields.append((child, label))
+    mapped = {}
+    for child, label in fields:
+        name = label.rsplit("/", 1)[-1]
+        key = ("publication" if name == "publication-reference"
+               else BATCH_HEADER_FIELDS.get(batch_header_key(name)))
+        if key is None:
+            if name in XML_BATCH_REFERENCES | XML_BATCH_REFERENCE_GROUPS and xml_reference_valid(child):
+                continue
+            raise BatchMappingError(f"专利 XML 第 {row} 项含未支持的文献字段或引文层次")
+        if name == "publication-reference":
+            valid = xml_publication_reference_valid(child)
+        elif key in {"publication", "version"}:
+            valid = not len(child) and xml_batch_attributes_valid(child)
+        elif key == "title":
+            valid = xml_text_valid(child, XML_BATCH_INLINE)
+        else:
+            valid = xml_text_valid(child, XML_BATCH_BODY, references=True)
+        if not valid:
+            raise BatchMappingError(f"专利 XML 第 {row} 项的 {key} 含归属不明的属性或层次")
+        if key in mapped:
+            raise BatchMappingError(f"专利 XML 第 {row} 项的 {key} 字段重复，需要明确映射")
+        mapped[key] = child, label
+    if not {"publication", "title"} <= mapped.keys():
+        raise ValueError(f"专利 XML 第 {row} 项缺少明确的公开号或标题字段")
+    columns = {key: label for key, (_, label) in mapped.items()}
+    values = {key: xml_publication(child) if xml_local(child) == "publication-reference" else xml_batch_text(child)
+              for key, (child, _) in mapped.items() if not preview or key in BATCH_PREVIEW_FIELDS}
+    return batch_record(values, columns, "XML", row, preview)
+
+
+def xml_batch(raw, preview):
+    root = batch_xml(raw)
+    tag = xml_local(root)
+    if tag not in XML_BATCH_CONTAINER_TAGS and tag not in XML_BATCH_ROW_TAGS:
+        raise ValueError("专利 XML 根元素不是可识别的文献或文献列表，需要明确映射")
+    if tag in XML_BATCH_CONTAINER_TAGS:
+        if not xml_batch_attributes_valid(root) or not xml_children_only(root):
+            yield BatchRowProblem("XML", 0, "专利 XML 文献列表外层含未映射的属性或文字，文献数量待核", False)
+        rows = list(root)
+    else:
+        rows = [root]
+    length_check(len(rows), MAX_BATCH_RECORDS, "XML 批量项目数")
+    for row, item in enumerate(rows, 1):
+        if xml_local(item) not in XML_BATCH_ROW_TAGS:
+            yield BatchRowProblem("XML", 0, f"专利 XML 第 {row} 项结构未映射，文献数量待核", False)
+            continue
+        try:
+            yield xml_batch_record(item, row, preview)
+        except BatchMappingError as exc:
+            yield BatchRowProblem("XML", 0, str(exc), False)
+        except ValueError as exc:
+            yield BatchRowProblem("XML", row, str(exc))
+
+
+HTML_BATCH_CELL_TAGS = frozenset({"a", "abbr", "b", "bdi", "bdo", "blockquote", "br", "cite", "code", "data", "dd",
+                                  "del", "dfn", "div", "dl", "dt", "em", "i", "ins", "kbd", "li", "mark", "ol", "p",
+                                  "pre", "q", "ruby", "rp", "rt", "s", "samp", "small", "span", "strong", "sub",
+                                  "sup", "time", "u", "ul", "var", "wbr"})
+HTML_BATCH_TABLE_GROUPS = frozenset({"thead", "tbody", "tfoot", "colgroup"})
+HTML_BATCH_PAGE_TAGS = HTML_BATCH_CELL_TAGS | {"html", "head", "body", "title", "meta", "header", "main", "footer",
+                                               "section", "h1", "h2", "h3", "h4", "h5", "h6", "hr"}
+HTML_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+                            "source", "track", "wbr"})
+HTML_BATCH_ATTRIBUTES = frozenset({"id", "class", "style", "title", "lang", "dir", "align", "valign",
+                                   "width", "height"})
+HTML_BATCH_TAG_ATTRIBUTES = {
+    "a": {"href"}, "table": {"border", "cellpadding", "cellspacing"},
+    "td": {"rowspan", "colspan", "headers"}, "th": {"rowspan", "colspan", "headers", "scope", "abbr"},
+    "col": {"span"}, "colgroup": {"span"}, "meta": {"name", "content", "charset"},
+}
+
+
+def html_batch_attributes_valid(tag, attrs):
+    allowed = HTML_BATCH_ATTRIBUTES | HTML_BATCH_TAG_ATTRIBUTES.get(tag, set())
+    return all(key in allowed and (key != "class" or not batch_class_has_document(value or ""))
+               and (key != "id" or not batch_has_qualified_marker(value or ""))
+               for key, value in attrs)
+
+
+class BatchHtmlTables(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables = []
+        self.table = None
+        self.row = None
+        self.cell = None
+        self.cell_tag = ""
+        self.cell_markup = []
+        self.records = 0
+        self.row_unmapped = False
+        self.table_unmapped = False
+        self.table_group = None
+        self.nested_tables = 0
+        self.document_outside_tables = False
+        self.unmapped_page_tags = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "iframe", "object", "embed", "link", "base", "form"} or any(
+            key in {"src", "srcset", "action", "formaction"} or key.startswith("on")
+            or (key in {"href", "xlink:href"} and value and not value.startswith("#"))
+            for key, value in attrs
+        ):
+            raise ValueError("HTML 不支持活动内容或外部引用")
+        if self.nested_tables:
+            if tag == "table":
+                self.nested_tables += 1
+                length_check(self.nested_tables, 128, "HTML 嵌套表格深度")
+            return
+        attributes_valid = html_batch_attributes_valid(tag, attrs)
+        if tag == "table":
+            if self.cell is not None:
+                self.row_unmapped = True
+                self.nested_tables = 1
+            elif self.table is not None:
+                raise ValueError("HTML 不支持嵌套表格")
+            else:
+                self.table = []
+                self.table_unmapped = not attributes_valid or bool(self.unmapped_page_tags)
+                self.table_group = None
+        elif tag == "tr":
+            if self.table is None or self.row is not None:
+                raise ValueError("HTML 表格行未正确闭合")
+            self.row = []
+            self.row_unmapped = not attributes_valid
+            if self.table_group == "colgroup":
+                self.table_unmapped = True
+        elif tag in {"td", "th"}:
+            if self.row is None or self.cell is not None or any(
+                key in {"rowspan", "colspan"} and value != "1" for key, value in attrs
+            ):
+                raise ValueError("HTML 单元格未闭合或含跨行跨列，需要明确映射")
+            self.cell, self.cell_tag = [], tag
+            self.cell_markup = []
+            self.row_unmapped |= not attributes_valid
+        elif self.cell is not None:
+            if tag not in HTML_BATCH_CELL_TAGS or not attributes_valid:
+                self.row_unmapped = True
+            elif tag == "br":
+                self.cell.append("\n")
+            elif tag not in HTML_VOID_TAGS:
+                self.cell_markup.append(tag)
+        elif self.row is not None:
+            self.row_unmapped = True
+        elif self.table is not None:
+            if tag in HTML_BATCH_TABLE_GROUPS and self.table_group is None and attributes_valid:
+                self.table_group = tag
+            elif tag != "col" or self.table_group != "colgroup" or not attributes_valid:
+                self.table_unmapped = True
+        elif tag not in HTML_BATCH_PAGE_TAGS or not attributes_valid:
+            self.document_outside_tables = True
+            if tag not in HTML_VOID_TAGS:
+                self.unmapped_page_tags.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.nested_tables:
+            if tag == "table":
+                self.nested_tables -= 1
+            return
+        if tag in {"td", "th"}:
+            if self.row is None or self.cell is None or self.cell_tag != tag:
+                raise ValueError("HTML 单元格未正确闭合")
+            self.row.append("".join(self.cell))
+            length_check(len(self.row), MAX_BATCH_COLUMNS, "HTML 表格列数")
+            self.row_unmapped |= bool(self.cell_markup)
+            self.cell = None
+        elif tag == "tr":
+            if self.table is None or not self.row or self.cell is not None:
+                raise ValueError("HTML 表格行无单元格或未正确闭合")
+            self.table.append(None if self.row_unmapped else self.row)
+            self.records += 1
+            length_check(self.records, MAX_BATCH_RECORDS * 2, "HTML 表格行数")
+            self.row = None
+        elif tag == "table":
+            if not self.table or self.row is not None:
+                raise ValueError("HTML 表格为空或未正确闭合")
+            self.tables.append(None if self.table_unmapped or self.table_group is not None else self.table)
+            self.table = None
+        elif self.cell is not None:
+            if self.cell_markup and self.cell_markup[-1] == tag:
+                self.cell_markup.pop()
+            elif tag not in {"br", "wbr"}:
+                self.row_unmapped = True
+        elif self.row is not None:
+            self.row_unmapped = True
+        elif self.table is not None:
+            if self.table_group == tag:
+                self.table_group = None
+            elif tag != "col":
+                self.table_unmapped = True
+        elif self.unmapped_page_tags and self.unmapped_page_tags[-1] == tag:
+            self.unmapped_page_tags.pop()
+
+    def handle_data(self, data):
+        if self.nested_tables:
+            return
+        if self.cell is not None:
+            if not self.row_unmapped:
+                self.cell.append(data)
+        elif self.table is not None and data.strip():
+            raise ValueError("HTML 表格含单元格外的文字，需要明确映射")
+
+
+def html_batch_cells(cells, number, columns):
+    if columns is None and any(batch_has_qualified_marker(label) for label in cells.values()):
+        raise ValueError(f"HTML 第 {number} 行含归属不明的限定表头")
+    return cells
+
+
+def html_batch(raw, preview):
+    parser = BatchHtmlTables()
+    parser.feed(raw.decode("utf-8-sig"))
+    parser.close()
+    if parser.table is not None or not parser.tables:
+        raise ValueError("HTML 需要完整且可映射的专利表格")
+    for index, table in enumerate(parser.tables, 1):
+        name = f"HTML 表 {index}"
+        if table is None:
+            yield BatchRowProblem(name, 0, f"{name} 含未支持的属性或表格层次，文献数量待核", False)
+            continue
+        rows = (BatchRowProblem(name, 0, f"{name} 第 {n} 行含归属不明的结构，文献数量待核", False)
+                if row is None else (n, {batch_column(col): value for col, value in enumerate(row, 1)})
+                for n, row in enumerate(table, 1))
+        yield from spreadsheet_table(rows, name, preview, read_cells=html_batch_cells)
+    if parser.document_outside_tables:
+        yield BatchRowProblem("HTML", 0, "HTML 表格外还有归属不明的文献结构，文献数量待核", False)
+
+
+def batch_records(path: Path, *, preview=False) -> list[dict]:
+    """Read one batch file, or report safe partial rows if rows or worksheet mappings fail."""
+    suffix = path.suffix.lower()
+    if suffix not in BATCH_EXTENSIONS:
+        raise ValueError("批量资料格式不受支持；可用 CSV、TSV、XLSX、可选 XLS、结构化 JSON/XML/HTML")
+    try:
+        if ".." in path.parts:
+            raise ValueError("批量资料路径不允许目录穿越")
+        reject_reparse_ancestors(path)
+        if not path.is_file():
+            raise ValueError("批量资料必须是单个普通文件")
+        raw = bounded_bytes(path, MAX_BATCH_BYTES)
+        spreadsheets = {".xlsx": xlsx_batch, ".xls": xls_batch}
+        handlers = {".json": json_batch, ".xml": xml_batch, ".html": html_batch, ".htm": html_batch}
+        sheet_order: list[str] = []
+        if suffix in {".csv", ".tsv"}:
+            rows = delimited_batch(raw, "," if suffix == ".csv" else "\t", preview)
+        elif suffix in spreadsheets:
+            rows = spreadsheets[suffix](raw, preview, sheet_order)
+        else:
+            rows = handlers[suffix](raw, preview)
+        records: list[dict] = []
+        problems: list[BatchRowProblem] = []
+        text_size = row_count = 0
+        for record in rows:
+            if not isinstance(record, BatchRowProblem) or record.row > 0:
+                row_count += 1
+                length_check(row_count, MAX_BATCH_RECORDS, "批量文献行数")
+            if isinstance(record, BatchRowProblem):
+                problems.append(record)
+                continue
+            text_size += sum(len(record.get(field, "")) for field in BATCH_HEADERS)
+            length_check(text_size, MAX_BATCH_BYTES, "批量文字字符数")
+            records.append(record)
+        if problems:
+            raise BatchRowsError(records, problems, sheet_order=sheet_order)
+        if not records:
+            raise ValueError("批量资料没有文献行")
+        return records
+    except (OSError, LookupError, RecursionError, UnicodeError, ET.ParseError, zipfile.BadZipFile,
+            zlib.error, struct.error) as exc:
+        raise ValueError(f"无法读入 {suffix} 批量资料：{exc}") from exc

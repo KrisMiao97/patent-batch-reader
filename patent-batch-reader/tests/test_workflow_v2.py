@@ -311,7 +311,7 @@ def fixed_pdf(page_count=2, content=None, *, compress=False, image=False):
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.source = self.root / "原文.txt"
         self.source.write_text("[0001] 阀片位于壶嘴内，倒水时打开。\r\n图1。", encoding="utf-8", newline="")
         self.analysis = self.root / "分析.md"
@@ -2532,6 +2532,776 @@ Inline <span id="Exact-ID"></span> anchor.
         else:
             from test_build_handoff import run_cli_in_batch
         return run_cli_in_batch(self, SCRIPTS / "reader_tools.py", *args, **kwargs)
+
+
+class BatchReadingTest(unittest.TestCase):
+    def test_review_sampling_boundaries_and_original_reference_signals(self):
+        normal = {"warnings": [], "claims": "1. 一种阀，包含进水口。\n"
+                  "2. 一种设备，包含权利要求1所述的阀。", "description": "流道与进水口相连。"}
+        bad_reference = {**normal, "claims": normal["claims"].replace("权利要求1", "权利要求9")}
+        self.assertTrue(wf.reading_plan(normal)["issues"])
+        self.assertEqual(wf.review_reasons(normal), [])
+        self.assertTrue(wf.review_reasons(bad_reference))
+        self.assertEqual(wf.review_reasons({**normal, "warnings": ["原件末尾待核"]}), ["原件末尾待核"])
+        seed = wf.fingerprint("stable sample seed")
+        policy = {"version": 1, "mode": "standard", "seed": seed, "required": []}
+        for count, expected in ((0, 0), (1, 1), (10, 1), (11, 2), (170, 17)):
+            with self.subTest(count=count):
+                entries = [{"task_id": f"p-{index}", "publication": f"虚构{index}", "kind": "technical"}
+                           for index in range(count)]
+                originals = {row["task_id"]: normal for row in entries}
+                expected_ids = sorted(originals, key=lambda key: (wf.fingerprint([seed, key]), key))[:expected]
+                plan = wf.batch_review_plan(entries, originals, policy, [], complete=True)
+                tasks = plan["tasks"]
+                self.assertEqual(plan["planned_count"], expected)
+                self.assertEqual({key for key, row in tasks.items() if row["sampled"]}, set(expected_ids))
+                self.assertEqual(plan, wf.batch_review_plan(entries[::-1], originals, policy, [], complete=True))
+                if count == 11:
+                    required = next(key for key in originals if key not in expected_ids)
+                    preregistered = {**policy, "required": [{"task_id": required, "reason": "核心技术"}]}
+                    with_required = wf.batch_review_plan(entries, originals, preregistered, [], complete=True)
+                    self.assertEqual(with_required["planned_count"], 3)
+                    self.assertEqual({key for key, row in with_required["tasks"].items() if row["sampled"]}, set(expected_ids))
+                    repeat = [{"task_id": expected_ids[0], "reason": "新疑点"}]
+                    self.assertEqual(wf.batch_review_plan(entries, originals, preregistered, repeat,
+                                                               complete=True)["planned_count"], 3)
+                    invalid = wf.batch_review_plan(entries, originals, preregistered, repeat, complete=True,
+                                                   host_snapshot_valid=False)
+                    self.assertFalse(invalid["complete"])
+                    self.assertIsNone(invalid["planned_count"])
+                    self.assertEqual({key for key, row in invalid["tasks"].items() if row["sampled"]}, set(expected_ids))
+                    self.assertEqual(invalid["tasks"][expected_ids[0]]["added"], "新疑点")
+
+    def record(self, claims=None, description=None):
+        record = {
+            "task_id": "fictional-task", "run_id": "fictional-run", "generation": 1,
+            "publication": "CN-FICTION-A", "title": "虚构导流阀", "sheet": "专利", "row": 2,
+            "version": "A", "kind": "technical", "columns": {"claims": "L", "description": "M"},
+            "warnings": [], "source_sha256": wf.digest_bytes(b"fictional input"),
+            "claims": claims if claims is not None else (
+                "权利要求书\r\n\u3000１ ． 一种导流阀，包含开有导孔的阀体，导孔接通进水腔。\r\n"
+                " 2. 根据权利要求１所述的导流阀，其导孔内设有可更换的滤片。"
+            ),
+            "description": description if description is not None else (
+                "技术领域\r\n本装置适用于小型供水回路。\r\n"
+                "具体实施方式\r\n滤片置于入口凹槽中，取下压环后可更换滤片。"
+            ),
+        }
+        record["record_sha256"] = wf.fingerprint(record)
+        return record
+
+    def draft(self, record):
+        sections = wf.reading_plan(record)["sections"]
+        return {
+            **{key: record[key] for key in ("task_id", "run_id", "generation", "record_sha256")},
+            "claims": [
+                {"number": 1, "kind": "independent", "subject": "导流阀",
+                 "features": "带导孔的阀体和进水腔", "relation": "阀体的孔与进水腔连通",
+                 "quote": "导孔接通进水腔"},
+                {"number": 2, "kind": "dependent", "parents": [1],
+                 "addition": "在导孔里加装可拆换滤片", "quote": "导孔内设有可更换的滤片"},
+            ],
+            "sections": [
+                {"id": sections[0]["id"], "finding": "应用场景是小型供水系统",
+                 "quote": "本装置适用于小型供水回路。"},
+                {"id": sections[1]["id"], "finding": "入口凹槽收纳滤片，拆压环即可取出",
+                 "quote": "滤片置于入口凹槽中，取下压环后可更换滤片。"},
+            ],
+        }
+
+    def test_original_codepoint_ranges_and_complete_text_with_pending_figures(self):
+        record = self.record()
+        plan = wf.reading_plan(record)
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual([item["number"] for item in plan["claims"]], [1, 2])
+        self.assertEqual(len(plan["sections"]), 2)
+        for field, ranges in (("claims", plan["claims"]), ("description", plan["sections"])):
+            self.assertEqual("".join(record[field][x["start"]:x["end"]] for x in ranges), record[field])
+        result = wf.check_reading(record, self.draft(record))
+        self.assertTrue(result["text_complete"], result)
+        self.assertEqual(result["figures"], "pending")
+        self.assertIsNone(result["next_entry"])
+
+    def test_partial_draft_continues_in_source_order(self):
+        record = self.record()
+        draft = self.draft(record)
+        draft["claims"].pop()
+        missing_id = draft["sections"].pop()["id"]
+        result = wf.check_reading(record, draft)
+        self.assertFalse(result["text_complete"])
+        self.assertEqual(result["missing_claims"], [2])
+        self.assertEqual(result["missing_sections"], [missing_id])
+        self.assertEqual((result["next_entry"]["kind"], result["next_entry"]["number"]), ("claim", 2))
+        draft["claims"] = self.draft(record)["claims"]
+        result = wf.check_reading(record, draft)
+        self.assertEqual((result["next_entry"]["kind"], result["next_entry"]["id"]), ("section", missing_id))
+
+    def test_strict_draft_identity_and_no_self_declared_status(self):
+        record = self.record()
+        for key, value in (("generation", True), ("run_id", "another-run"), ("task_id", "other"),
+                           ("record_sha256", "0" * 64), ("text_complete", True), ("figures", "complete")):
+            with self.subTest(key=key):
+                draft = self.draft(record)
+                draft[key] = value
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [1, 2])
+                self.assertEqual(result["figures"], "pending")
+        draft = self.draft(record)
+        record["description"] += "原件已变化。"
+        self.assertFalse(wf.check_reading(record, draft)["text_complete"])
+        self.assertFalse(wf.check_reading([], draft)["text_complete"])
+
+    def test_only_the_invalid_entries_remain_missing(self):
+        record = self.record()
+        for changes in ({"parents": [True]}, {"parents": [2]}, {"parents": [1, 1]},
+                        {"addition": "有相关技术特征"}, {"quote": "导孔接通进水腔"},
+                        {"addition": "导孔内设有可更换的滤片"}, {"status": "complete"}):
+            with self.subTest(changes=changes):
+                draft = self.draft(record)
+                draft["claims"][1].update(changes)
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [2])
+                self.assertEqual(result["missing_sections"], [])
+        draft = self.draft(record)
+        draft["claims"].append(deepcopy(draft["claims"][0]))
+        draft["sections"][0]["finding"] = draft["sections"][0]["quote"]
+        result = wf.check_reading(record, draft)
+        self.assertEqual(result["missing_claims"], [1])
+        self.assertEqual(result["missing_sections"], [draft["sections"][0]["id"]])
+        draft = self.draft(record)
+        draft["claims"][0]["number"] = True
+        self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [1])
+
+    def test_source_reference_ranges_and_unknown_claims_keep_other_entries(self):
+        record = self.record(claims=(
+            "1. 一种虚构装置，具有进水口。\r\n"
+            "２、 一种清洗方法，将清水引入阀内。\r\n"
+            "３. 如权利要求1 - 2中任一项所述的装置，增设滤片。\r\n"
+            "4 . 根据权利要求 1 或 2 所述的装置，增设定位环。\r\n"
+            "5. 根据权利要求1、2~4中任一项所述的装置，增设外罩。\r\n"
+            "6. 根据权利要求2至5任意一项所述的装置，增设通气口。\r\n"
+            "7. 根据该项所述，装配方向朝前。\r\n"
+            "8. 根据权利要求99所述的装置，增设螺栓。\r\n"
+            "９　 一种校验方法，判断回路是否连通。"
+        ))
+        plan = wf.reading_plan(record)
+        self.assertEqual([item["number"] for item in plan["claims"]], list(range(1, 10)))
+        by_number = {item["number"]: item for item in plan["claims"]}
+        for number, parents in {3: [1, 2], 4: [1, 2], 5: [1, 2, 3, 4], 6: [2, 3, 4, 5]}.items():
+            self.assertEqual(by_number[number]["parents"], parents)
+        self.assertEqual([by_number[n]["kind"] for n in (1, 7, 8, 9)],
+                         ["independent", "unknown", "unknown", "independent"])
+        self.assertTrue(plan["issues"])
+        record = self.record(claims="1. 一种进水阀。\n1. 一种排水阀。\n3. 一种检漏方法。")
+        plan = wf.reading_plan(record)
+        self.assertEqual([item["number"] for item in plan["claims"]], [1, 1, 3])
+        self.assertTrue(plan["issues"])
+
+    def test_long_description_without_newlines_preserves_sentences_and_covers_tail(self):
+        sentences = [f"第{n}种虚构配置将导水片装入靠近检修口的可拆式安装凹槽。" for n in range(800)]
+        source = "技术领域：本装置用于循环供水。具体实施方式：" + "".join(sentences)
+        record = self.record(description=source)
+        sections = wf.reading_plan(record)["sections"]
+        self.assertGreater(len(sections), 4)
+        self.assertEqual(sections[1]["start"], source.index("具体实施方式"))
+        self.assertEqual("".join(source[item["start"]:item["end"]] for item in sections), source)
+        self.assertTrue(all(source[item["end"] - 1] == "。" for item in sections))
+        result = wf.check_reading(record)
+        self.assertEqual(result["missing_sections"][-1], sections[-1]["id"])
+
+    def test_quote_uniqueness_is_local_and_same_evidence_cannot_pad_a_draft(self):
+        sentence = "导流切换时需要锁紧调节环。"
+        record = self.record(description=f"发明内容\n{sentence}\n具体实施方式\n{sentence}")
+        draft = self.draft(record)
+        draft["sections"][0].update(finding="切换导流方向之前要防止调节环松动", quote=sentence)
+        draft["sections"][1].update(finding="装配时锁环负责切换状态的定位", quote=sentence)
+        self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+        draft["sections"][1]["finding"] = draft["sections"][0]["finding"]
+        self.assertFalse(wf.check_reading(record, draft)["text_complete"])
+        record = self.record(description=f"发明内容\n{sentence}{sentence}\n具体实施方式\n{sentence}")
+        draft["record_sha256"] = record["record_sha256"]
+        result = wf.check_reading(record, draft)
+        self.assertEqual(result["missing_sections"], [draft["sections"][0]["id"]])
+
+    def test_heading_is_not_evidence_and_empty_text_is_not_complete(self):
+        record = self.record(description=(
+            "说明书\r\n附图说明\r\n技术领域\r\n本装置适用于小型供水回路。\r\n"
+            "具体实施方式\r\n滤片置于入口凹槽中，取下压环后可更换滤片。"
+        ))
+        draft = self.draft(record)
+        self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+        for value in ({"quote": "技术领域"}, {"finding": "原文记载：本装置适用于小型供水回路。"}):
+            with self.subTest(changes=value):
+                draft = self.draft(record)
+                draft["sections"][0].update(value)
+                result = wf.check_reading(record, draft)
+                self.assertEqual(result["missing_sections"], [draft["sections"][0]["id"]])
+        record = self.record(claims="", description="  ")
+        draft = {
+            **{key: record[key] for key in ("task_id", "run_id", "generation", "record_sha256")},
+            "claims": [], "sections": [],
+        }
+        result = wf.check_reading(record, draft)
+        self.assertFalse(result["text_complete"])
+        self.assertTrue(result["issues"])
+
+
+    def test_duplicate_summary_cannot_be_padded_with_different_quotes(self):
+        record = self.record()
+        draft = self.draft(record)
+        for section in draft["sections"]:
+            section["finding"] = "这个技术方案值得关注"
+        self.assertNotEqual(draft["sections"][0]["quote"], draft["sections"][1]["quote"])
+        self.assertFalse(wf.check_reading(record, draft)["text_complete"])
+
+        record = self.record(description=(
+            "发明内容\n本方案令调节环卡入阀体。\n"
+            "具体实施方式\n拆卸时沿阀体凹槽抽出调节环。"
+        ))
+        draft = self.draft(record)
+        draft["sections"][0].update(finding="调节环与阀体配合", quote="调节环卡入阀体")
+        draft["sections"][1].update(finding="调节环与阀体配合。", quote="沿阀体凹槽抽出调节环")
+        result = wf.check_reading(record, draft)
+        self.assertFalse(result["text_complete"])
+        self.assertEqual(result["missing_sections"], [draft["sections"][1]["id"]])
+        self.assertTrue(any("归纳" in issue and "重复" in issue for issue in result["issues"]))
+
+    def test_unrelated_prose_with_valid_quotes_does_not_count_as_reading(self):
+        record = self.record()
+        for field, key, value in (
+            ("sections", "finding", "团队应当在周末整理二楼会议室"),
+            ("sections", "finding", "该装置采用先进的技术方案"),
+            ("claims", "addition", "木板通过铰链装配到衣柜背面"),
+        ):
+            with self.subTest(field=field, key=key, value=value):
+                draft = self.draft(record)
+                draft[field][1][key] = value
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                if field == "sections":
+                    self.assertEqual(result["missing_sections"], [draft["sections"][1]["id"]])
+                else:
+                    self.assertEqual(result["missing_claims"], [2])
+        draft = self.draft(record)
+        draft["sections"][0]["finding"] = "本装置采用先进的技术方案"
+        self.assertEqual(wf.check_reading(record, draft)["missing_sections"], [draft["sections"][0]["id"]])
+        draft = self.draft(record)
+        draft["claims"][0]["features"] = "阀体内部开孔"
+        self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+        draft["claims"][0]["features"] = "箱柜背部带木质铰链"
+        self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [1])
+
+    def test_bare_claim_subjects_and_standard_range_wording(self):
+        claims = [
+            "1.过滤组件，所述过滤组件包括：滤芯和承载框。",
+            *(f"{n}.一种虚构过滤方法，将液体从入口导入。" for n in range(2, 19)),
+            "19.过滤设备，包括：导管及过滤组件。",
+            "20.根据权利要求1-4任一权利要求所述的过滤组件，其中承载框设有滑槽。",
+        ]
+        source = "\r\n".join(claims)
+        plan = wf.reading_plan(self.record(claims=source))
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual([item["number"] for item in plan["claims"]], list(range(1, 21)))
+        for number in (1, 19):
+            self.assertEqual(plan["claims"][number - 1]["kind"], "independent")
+        self.assertEqual(plan["claims"][-1]["kind"], "dependent")
+        self.assertEqual(plan["claims"][-1]["parents"], [1, 2, 3, 4])
+        self.assertEqual("".join(source[item["start"]:item["end"]] for item in plan["claims"]), source)
+
+    def test_cross_category_references_and_source_typos_remain_pending(self):
+        original = self.record()
+        record = self.record(claims=(
+            original["claims"] + "\r\n"
+            "3.流体处理方法，所述方法能够应用于前述权利要求1至2任一项所述的导流阀。\r\n"
+            "4.一种执行权利要求3所述流体处理方法的设备，具有处理腔。\r\n"
+            "5.根据权利1所述的导流阀，其阀体设有盖板。\r\n"
+            "6.根据权利要求2述的导流阀，其滤片设有把手。\r\n"
+            "7.过滤设备，包括：导管及过滤组件。"
+        ))
+        plan = wf.reading_plan(record)
+        self.assertEqual([item["kind"] for item in plan["claims"]],
+                         ["independent", "dependent", "independent", "independent",
+                          "unknown", "unknown", "independent"])
+        for number in (3, 4):
+            self.assertNotIn("parents", plan["claims"][number - 1])
+            self.assertTrue(any(f"权利要求 {number} " in issue and "关联被引项" in issue for issue in plan["issues"]))
+        for number in (5, 6):
+            self.assertNotIn("parents", plan["claims"][number - 1])
+            self.assertTrue(any(f"权利要求 {number} " in issue for issue in plan["issues"]))
+        draft = self.draft(record)
+        draft["claims"].append({
+            "number": 3, "kind": "independent", "subject": "流体处理方法",
+            "features": "应用对象涉及导流阀", "relation": "处理方法用于导流阀",
+            "quote": "能够应用于前述权利要求1至2任一项所述的导流阀",
+        })
+        result = wf.check_reading(record, draft)
+        self.assertEqual(result["missing_claims"], [3, 4, 5, 6, 7])
+        self.assertEqual(result["next_entry"]["number"], 3)
+        self.assertEqual(result["missing_sections"], [])
+
+
+    def independent_reference_draft(self, claim_text):
+        record = self.record(claims=self.record()["claims"] + f"\r\n3.{claim_text}，其处理腔内装有可拆滤筒。")
+        draft = self.draft(record)
+        draft["claims"].append({
+            "number": 3, "kind": "independent", "subject": "流体处理设备",
+            "features": "采用处理腔和可拆换滤筒", "relation": "可拆换滤筒安装在处理腔内",
+            "quote": "其处理腔内装有可拆滤筒", "references": [1, 2],
+        })
+        return record, draft
+
+    def test_independent_reference_draft_checks_numbers_and_keeps_review_notice(self):
+        for text in (
+            "一种执行权利要求1-2中任一项所述处理流程的流体处理设备",
+            "一种连接权利要求1所述导流阀并配合权利要求2所述滤片的流体处理设备",
+            "一种连接权利要求1或权利要求2所述导流阀的流体处理设备",
+        ):
+            with self.subTest(text=text):
+                record, draft = self.independent_reference_draft(text)
+                entry = wf.reading_plan(record)["claims"][2]
+                self.assertEqual(entry["kind"], "independent")
+                self.assertTrue(entry["reference_pending"])
+                self.assertTrue(entry["reference_verifiable"])
+                self.assertNotIn("parents", entry)
+                self.assertNotIn("references", entry)
+                self.assertTrue(any("关联被引项" in issue for issue in wf.reading_plan(record)["issues"]))
+                result = wf.check_reading(record, draft)
+                self.assertTrue(result["text_complete"], result)
+                self.assertEqual(result["missing_claims"], [])
+                self.assertEqual(result["issues"], [])
+
+        record, draft = self.independent_reference_draft("一种连接权利要求1所述导流阀的流体处理设备")
+        draft["claims"][2]["references"] = [1]
+        self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+
+    def test_independent_reference_expands_the_entire_number_range(self):
+        original, draft = self.independent_reference_draft("一种流体处理设备")
+        claims = (
+            original["claims"].rsplit("\r\n", 1)[0] + "\r\n"
+            "3.一种清洁方法，将清水接入回路。\r\n"
+            "4.一种定位方法，以支架定位滤筒。\r\n"
+            "5.一种夹持机构，设有两片夹板。\r\n"
+            "6.一种执行权利要求2-5中任一项所述流程的流体处理设备，其处理腔内装有可拆滤筒。"
+        )
+        record = self.record(claims=claims)
+        draft["record_sha256"] = record["record_sha256"]
+        draft["claims"][2].update(number=6, references=[2, 3, 4, 5])
+        self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [3, 4, 5])
+        draft["claims"][2]["references"] = [2, 5]
+        self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [3, 4, 5, 6])
+
+    def test_independent_reference_draft_rejects_omissions_extras_and_invented_relations(self):
+        record, draft = self.independent_reference_draft("一种执行权利要求1至2中任一项所述流程的流体处理设备")
+        bare = deepcopy(draft)
+        del bare["claims"][2]["references"]
+        result = wf.check_reading(record, bare)
+        self.assertFalse(result["text_complete"])
+        self.assertEqual(result["missing_claims"], [3])
+        self.assertEqual(result["next_entry"]["number"], 3)
+        for edits in (
+            {"references": [1]}, {"references": [1, 3]}, {"references": [1, 2, 4]},
+            {"references": [1, 2, 2]}, {"references": [True, 2]}, {"references": "1,2"},
+            {"reference_pending": False}, {"relation": "涉及权利要求1至2的关联引用"},
+            {"relation": "条形码与订单编号绑定"}, {"quote": "导孔接通进水腔"},
+        ):
+            with self.subTest(edits=edits):
+                altered = deepcopy(draft)
+                altered["claims"][2].update(edits)
+                result = wf.check_reading(record, altered)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [3])
+        altered = deepcopy(draft)
+        altered["claims"][0]["references"] = [2]
+        self.assertEqual(wf.check_reading(record, altered)["missing_claims"], [1])
+
+    def test_independent_reference_draft_leaves_malformed_and_out_of_scope_source_pending(self):
+        for text in (
+            "一种连接权利1所述导流阀与权利要求2所述滤片的流体处理设备",
+            "一种连接权利要求1所述导流阀与权利要求2述滤片的流体处理设备",
+            "一种连接权利要求1所述导流阀或2所述滤片的流体处理设备",
+            "一种连接权利要求1所述导流阀以及某项权利要求所述滤片的流体处理设备",
+            "一种执行权利要求1至3任一项所述流程的流体处理设备",
+            "一种执行权利要求1或9所述流程的流体处理设备",
+            "一种执行权利要求1到2之后若干项所述流程的流体处理设备",
+        ):
+            with self.subTest(text=text):
+                record, draft = self.independent_reference_draft(text)
+                self.assertFalse(wf.reading_plan(record)["claims"][2]["reference_verifiable"])
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [3])
+                self.assertTrue(any("关联被引项" in issue for issue in result["issues"]))
+
+
+    def grouped_reference_draft(self, claim_text):
+        record = self.record(claims=(
+            self.record()["claims"] + "\r\n"
+            "3.一种清洁方法，清水经进水管进入冲洗槽。\r\n"
+            "4.一种定位机构，弹簧将定位销推入卡槽。\r\n"
+            f"5.{claim_text}"
+        ))
+        draft = self.draft(record)
+        draft["claims"].extend([
+            {"number": 3, "kind": "independent", "subject": "清洁方法",
+             "features": "设置进水管和冲洗槽", "relation": "水经进水管被引入冲洗槽",
+             "quote": "清水经进水管进入冲洗槽"},
+            {"number": 4, "kind": "independent", "subject": "定位机构",
+             "features": "压紧弹簧、定位销和卡槽", "relation": "定位销受弹簧作用插入卡槽",
+             "quote": "弹簧将定位销推入卡槽"},
+            {"number": 5, "kind": "independent", "subject": "调节装置",
+             "features": "带执行指令的控制器", "relation": "控制器执行所引用的调节方法",
+             "quote": "其控制器可执行", "references": [1, 2, 3, 4]},
+        ])
+        return record, draft
+
+    def test_independent_reference_expands_both_groups_before_shared_predicate(self):
+        for references in (
+            "权利要求1-2中任一项或权利要求3-4中任一项所述",
+            "权利要求1至2中任一项 或者 权利要求3至4中任一项所述",
+        ):
+            with self.subTest(references=references):
+                record, draft = self.grouped_reference_draft(f"一种装置，其控制器可执行{references}的调节方法。")
+                entry = wf.reading_plan(record)["claims"][4]
+                self.assertEqual(entry["kind"], "independent")
+                self.assertTrue(entry["reference_verifiable"])
+                result = wf.check_reading(record, draft)
+                self.assertTrue(result["text_complete"], result)
+                for incomplete in ([1, 2], [3, 4], [1, 2, 3, 4, 111]):
+                    draft["claims"][4]["references"] = incomplete
+                    self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [5])
+
+    def test_grouped_reference_requires_every_group_to_be_clear_and_in_scope(self):
+        for references in (
+            "权利要求1-2中任一项或权利要求111所述",
+            "权利要求1-2中任一项或权利要求3-4中任一项",
+            "权利要求1-2中任一项或权利要求3-4之后若干项所述",
+            "权利要求1-2中任一项或权利3-4中任一项所述",
+        ):
+            with self.subTest(references=references):
+                record, draft = self.grouped_reference_draft(f"一种装置，其控制器可执行{references}的调节方法。")
+                self.assertFalse(wf.reading_plan(record)["claims"][4]["reference_verifiable"])
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [5])
+                self.assertEqual(result["next_entry"]["number"], 5)
+
+    def test_grouped_reference_does_not_expand_dependent_claim_opening(self):
+        record, _ = self.grouped_reference_draft(
+            "根据权利要求1-2中任一项或权利要求3-4中任一项所述的装置，其控制器可执行调节方法。"
+        )
+        plan = wf.reading_plan(record)
+        entry = plan["claims"][4]
+        self.assertEqual(entry["kind"], "unknown")
+        self.assertNotIn("parents", entry)
+        self.assertTrue(any("权利要求 5" in issue and "从属范围不明确" in issue for issue in plan["issues"]))
+
+    def test_inline_claims_require_separate_evidence_and_preserve_offsets(self):
+        claim_one = "1.一种导流阀，包含开有导孔的阀体，导孔直径为2.5毫米，导孔接通进水腔。"
+        claim_two = "２．减震装置，包括装在基座内的弹簧，弹簧压紧止挡块。"
+        for separator in (" ", "　", "", "\r\n"):
+            with self.subTest(separator=separator):
+                source = claim_one + separator + claim_two
+                record = self.record(claims=source)
+                plan = wf.reading_plan(record)
+                self.assertEqual(plan["issues"], [])
+                self.assertEqual([entry["number"] for entry in plan["claims"]], [1, 2])
+                first, second = plan["claims"]
+                self.assertEqual(source[first["start"]:first["end"]] + source[second["start"]:second["end"]], source)
+                self.assertEqual(source[second["start"]:second["end"]].lstrip(), claim_two)
+                draft = self.draft(record)
+                draft["claims"].pop()
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [2])
+                self.assertEqual(result["next_entry"]["number"], 2)
+                draft["claims"].append({
+                    "number": 2, "kind": "independent", "subject": "减震装置",
+                    "features": "基座内采用弹簧和止挡块", "relation": "由弹簧抵紧止挡块",
+                    "quote": "弹簧压紧止挡块",
+                })
+                result = wf.check_reading(record, draft)
+                self.assertTrue(result["text_complete"], result)
+
+    def test_inline_decimal_and_numbered_steps_do_not_create_claims(self):
+        for separator in ("；", "。 "):
+            with self.subTest(separator=separator):
+                record = self.record(claims=(
+                    f"1.一种导流阀，包含开有导孔的阀体，装配顺序为：1.安装阀体{separator}2.连接进水腔。"
+                    " 装配后导孔直径为 2.5 毫米，导孔接通进水腔。"
+                ))
+                draft = self.draft(record)
+                draft["claims"].pop()
+                self.assertEqual([entry["number"] for entry in wf.reading_plan(record)["claims"]], [1])
+                result = wf.check_reading(record, draft)
+                self.assertTrue(result["text_complete"], result)
+
+    def test_ambiguous_inline_number_and_missing_number_block_completion(self):
+        for continuation, number in ((" 2.阻尼结构配置在基座内。", 2), (" 3.一种定位机构，弹簧压紧定位销。", 3)):
+            with self.subTest(continuation=continuation):
+                record = self.record(claims="1.一种导流阀，阀体的导孔接通进水腔。" + continuation)
+                draft = self.draft(record)
+                draft["claims"].pop()
+                result = wf.check_reading(record, draft)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result["missing_claims"], [number])
+                self.assertEqual(result["next_entry"]["number"], number)
+                self.assertTrue(any("编号" in issue for issue in result["issues"]), result)
+
+    def test_numbered_claims_with_digit_initial_subjects_keep_the_original_ranges(self):
+        first = "1.一种导流阀，阀体的导孔接通进水腔。"
+        for gap in ("", " ", "\r\n"):
+            for marker, subject in (("2、", "3D打印装置"), ("２．", "５轴成形设备"),
+                                    ("2.", "3D打印装置"), ("2：", "360度旋转机构")):
+                with self.subTest(gap=gap, marker=marker, subject=subject):
+                    second = f"{marker}{subject}，包括激光器和工作台。"
+                    record = self.record(claims=first + gap + second)
+                    plan = wf.reading_plan(record)
+                    self.assertEqual(plan["issues"], [])
+                    self.assertEqual([entry["number"] for entry in plan["claims"]], [1, 2])
+                    last = plan["claims"][1]
+                    self.assertEqual(last["kind"], "independent")
+                    self.assertEqual(record["claims"][last["start"]:last["end"]].lstrip(), second)
+                    draft = self.draft(record)
+                    draft["claims"].pop()
+                    self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [2])
+                    draft["claims"].append({
+                        "number": 2, "kind": "independent", "subject": subject,
+                        "features": "工作台配备激光器", "relation": "激光器与工作台配合",
+                        "quote": "包括激光器和工作台",
+                    })
+                    self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+
+    def test_unclear_digit_initial_claims_after_complete_claim_require_review(self):
+        first = "1.一种导流阀，阀体的导孔接通进水腔。"
+        for second in ("2.3D模块沿侧边排布。", "2、5轴平台沿侧边排布。", "３．360度支架沿侧边排布。", "2.5"):
+            for gap in (" ", "\r\n"):
+                with self.subTest(gap=gap, second=second):
+                    record = self.record(claims=first + gap + second)
+                    draft = self.draft(record)
+                    draft["claims"].pop()
+                    result = wf.check_reading(record, draft)
+                    self.assertFalse(result["text_complete"])
+                    self.assertEqual(result["next_entry"]["number"], int(second[0]))
+                    self.assertTrue(result["issues"])
+
+    def test_bare_digit_initial_claims_can_follow_an_unterminated_claim(self):
+        for sep in (" ", "；", "\n"):
+            with self.subTest(sep=sep):
+                record = self.record(claims=(
+                    "1.一种导流阀，阀体的导孔接通进水腔"
+                    f"{sep}2、3D打印装置，包括激光器和工作台。"
+                    "3.根据权利要求2所述的装置，其工作台设有滑轨。"
+                ))
+                plan = wf.reading_plan(record)
+                self.assertEqual(plan["issues"], [])
+                self.assertEqual([entry["number"] for entry in plan["claims"]], [1, 2, 3])
+                self.assertEqual(plan["claims"][2]["parents"], [2])
+
+    def test_decimal_measurements_remain_in_the_claim_even_if_the_line_wraps(self):
+        for decimal in (" 2.5毫米", "\r\n2.5 毫米", "\r\n２．５mm"):
+            with self.subTest(decimal=decimal):
+                record = self.record(claims=(
+                    f"1.一种导流阀，阀体内径为{decimal}，阀体的导孔接通进水腔。"
+                    f"采用直径为{decimal}的定位结构，包括压环和支架。"
+                ))
+                plan = wf.reading_plan(record)
+                self.assertEqual(plan["issues"], [])
+                self.assertEqual([entry["number"] for entry in plan["claims"]], [1])
+                draft = self.draft(record)
+                draft["claims"].pop()
+                self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+
+    def test_claim_layout_variants_preserve_each_original_range(self):
+        subjects = (
+            ("3D打印装置，包括激光器和工作台。", "independent"),
+            ("１２路采集系统，具有记录器和传感器。", "independent"),
+            ("一种过滤组件，包含滤芯和密封圈。", "independent"),
+            ("根据权利要求1所述的导流阀，其阀体设有排气孔。", "dependent"),
+        )
+        first = "权利要求书\r\n１\u2009一种导流阀，导孔接通进水腔。"
+        third = "３）一种定位机构，其定位销抵靠基座。"
+        for gap in (" ", "\t", "\r\n", "\u3000", "\u00a0", "\u202f", "\u2009", "\u2002", "\u2028", "\u2029"):
+            for marker in ("2 ", "２\u00a0", "2. ", "２．", "2、", "２：", "2）", "（2）", "（\u20092 ）", "２\u2028"):
+                for title, kind in subjects:
+                    with self.subTest(gap=gap, marker=marker, title=title):
+                        second = marker + title
+                        source = first + gap + second + gap + third
+                        record = self.record(claims=source)
+                        plan = wf.reading_plan(record)
+                        self.assertEqual(plan["issues"], [])
+                        self.assertEqual([entry["number"] for entry in plan["claims"]], [1, 2, 3])
+                        self.assertEqual(plan["claims"][1]["kind"], kind)
+                        slices = [source[entry["start"]:entry["end"]] for entry in plan["claims"]]
+                        self.assertEqual("".join(slices), source)
+                        self.assertEqual(slices[1].strip(), second)
+                        if kind == "dependent":
+                            self.assertEqual(plan["claims"][1]["parents"], [1])
+                        draft = self.draft(record)
+                        draft["claims"].pop()
+                        self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [2, 3])
+
+    def test_claim_layout_does_not_split_a_spaced_parent_list_or_subject(self):
+        for gap in (" ", "\u202f", "\r\n", "\u2028"):
+            with self.subTest(gap=gap):
+                record = self.record(claims=(
+                    "1.一种导流阀，导孔接通进水腔。2 5 轴成形设备，具有转台和刀架。"
+                    f"3.根据权利要求1，{gap}2 所述的导流设备，具有装在阀体上的挡板。"
+                ))
+                plan = wf.reading_plan(record)
+                self.assertEqual(plan["issues"], [])
+                self.assertEqual([entry["number"] for entry in plan["claims"]], [1, 2, 3])
+                self.assertEqual(plan["claims"][2]["parents"], [1, 2])
+
+    def test_unknown_layout_after_a_claim_cannot_pass_on_prior_evidence(self):
+        first = "１\u00a0一种导流阀，导孔接通进水腔。"
+        for gap in (" ", "\u00a0", "\r\n", "\u2028"):
+            for fragment in ("２ 3D模组", "2\u2009弹性构件沿周向布置。", "２．5", "2", "３ 无法归属的片段"):
+                with self.subTest(gap=gap, fragment=fragment):
+                    record = self.record(claims=first + gap + fragment)
+                    draft = self.draft(record)
+                    draft["claims"].pop()
+                    result = wf.check_reading(record, draft)
+                    self.assertFalse(result["text_complete"])
+                    self.assertTrue(result["issues"], result)
+
+    def test_claim_layout_keeps_wrapped_measurements_and_ordinary_steps(self):
+        for gap in (" ", "\u00a0", "\u2009", "\r\n", "\u2028"):
+            for decimal, markers in (("２．５mm", ("1.", "2.")), ("2.5 毫米", ("（1）", "（2）")),
+                                     ("２\u00a0毫米", ("１\u00a0", "２\u2009"))):
+                with self.subTest(gap=gap, decimal=decimal, markers=markers):
+                    record = self.record(claims=(
+                        f"1.一种导流阀，阀体内径为{gap}{decimal}，装配顺序为：{gap}"
+                        f"{markers[0]}安装阀体；{gap}{markers[1]}接通进水腔。"
+                        "导孔接通进水腔。"
+                    ))
+                    plan = wf.reading_plan(record)
+                    self.assertEqual(plan["issues"], [])
+                    self.assertEqual([entry["number"] for entry in plan["claims"]], [1])
+                    draft = self.draft(record)
+                    draft["claims"].pop()
+                    self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+
+    def test_dependent_claim_requires_all_parents_in_comma_separated_choices(self):
+        for citations in ("1，2中任选一项", "１、２中任选其一", "第1项、第2项中的任意一项",
+                          "1或第2项中任取一项", "1，权利要求2中的任一项"):
+            with self.subTest(citations=citations):
+                record = self.record(claims=self.record()["claims"] + (
+                    f"\r\n3.根据权利要求{citations}所述的导流阀，其进水腔底部装有可拆卸的滤网。"
+                ))
+                draft = self.draft(record)
+                draft["claims"].append({
+                    "number": 3, "kind": "dependent", "parents": [1],
+                    "addition": "在进水腔底部加入可拆换滤网", "quote": "进水腔底部装有可拆卸的滤网",
+                })
+                plan = wf.reading_plan(record)
+                self.assertEqual(plan["issues"], [])
+                self.assertEqual(plan["claims"][2]["parents"], [1, 2])
+                self.assertEqual(wf.check_reading(record, draft)["missing_claims"], [3])
+                draft["claims"][2]["parents"] = [1, 2]
+                self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+
+    def test_dependent_claim_does_not_accept_first_parent_when_citation_is_incomplete(self):
+        for citation in ("1，2中任选一项", "1，3中任选一项所述", "1，2、99中任选一项所述",
+                         "1，2等权项所述", "1，权求2所述", "1，2或", "1", "1，",
+                         "1中的第2项所述", "1 中 的第2项所述", "1，2所述的"):
+            with self.subTest(citation=citation):
+                record = self.record(claims=self.record()["claims"] + f"\r\n3.根据权利要求{citation}")
+                plan = wf.reading_plan(record)
+                self.assertEqual(plan["claims"][2]["kind"], "unknown")
+                self.assertNotIn("parents", plan["claims"][2])
+                self.assertTrue(any("从属范围不明确" in issue for issue in plan["issues"]))
+                self.assertFalse(wf.check_reading(record)["text_complete"])
+
+    def test_additional_incomplete_choice_cannot_pass_with_only_the_opening_parent(self):
+        record, draft = self.grouped_reference_draft(
+            "根据权利要求1所述的导流阀，其进水腔底部装有可拆卸的滤网，适配权利要求3所述机构或4中任选一项。"
+        )
+        draft["claims"][4] = {
+            "number": 5, "kind": "dependent", "parents": [1], "references": [3],
+            "addition": "在进水腔底部加入可拆换滤网", "quote": "进水腔底部装有可拆卸的滤网",
+        }
+        result = wf.check_reading(record, draft)
+        self.assertFalse(result["text_complete"])
+        self.assertEqual(result["missing_claims"], [5])
+
+    def test_dependent_claim_checks_all_additional_citation_groups(self):
+        opening = "根据权利要求1所述的导流阀，其进水腔底部装有可拆卸的滤网"
+        for tail, valid in (
+            ("，滤网结合权利要求3或权利要求4所述的方案清洗或固定。", True),
+            ("，滤网通过权利要求3所述方法清洗，并由权利要求4所述机构固定。", True),
+            ("，滤网由权利要求99所述机构固定。", False),
+            ("，滤网结合权利要求3或权利要求99所述方案清洗或固定。", False),
+            ("，滤网结合权利要求3或权利要求4述方案清洗或固定。", False),
+            ("，滤网通过权利要求3所述方法或4所述方法清洗。", False),
+            ("，滤网通过权 利 要 求99所述方法清洗。", False),
+        ):
+            with self.subTest(tail=tail):
+                record, draft = self.grouped_reference_draft(opening + tail)
+                draft["claims"][-1] = {
+                    "number": 5, "kind": "dependent", "parents": [1],
+                    "addition": "在进水腔底部加入可拆换滤网", "quote": "进水腔底部装有可拆卸的滤网",
+                }
+                entry = wf.reading_plan(record)["claims"][-1]
+                self.assertEqual(entry["parents"], [1])
+                self.assertFalse(wf.check_reading(record, draft)["text_complete"])
+                for references in ([3], [4], [1, 3, 4], [3, 4, 99], [3, 4]):
+                    draft["claims"][-1]["references"] = references
+                    result = wf.check_reading(record, draft)
+                    if valid and references == [3, 4]:
+                        self.assertTrue(result["text_complete"], result)
+                    else:
+                        self.assertFalse(result["text_complete"])
+                        self.assertEqual(result["missing_claims"], [5])
+                        self.assertEqual(result["next_entry"]["number"], 5)
+
+    def test_reading_checks_publications_from_every_materials_jurisdiction(self):
+        record = self.record()
+        del record["record_sha256"]
+        record["publication"] = "CN999999101A"
+        record["record_sha256"] = wf.fingerprint(record)
+        draft = self.draft(record)
+        others = [f"{office}1234567" for office in sorted(mt.BATCH_COUNTRIES)]
+        others.extend(("ＨＫ１２３４５６７", "ＷＯ ２０９９ ／ ９９９９９９", "WO 2099/999999 A1",
+                       "ＣＡ－１２３４５６７－Ｃ", "US D123456 S1", "EA\u202f1234567", "GB1234"))
+        for publication in others:
+            with self.subTest(publication=publication):
+                draft["claims"][0]["subject"] = f"{publication}的导流阀"
+                result = wf.check_reading(record, draft)
+                self.assertEqual(result["missing_claims"], [1])
+                self.assertTrue(any("公开号" in issue for issue in result["issues"]), result)
+        for publication in ("CN999999101A", "ＣＮ９９９９９９１０１", "CN\u202f999999101", "CN999999101 A"):
+            with self.subTest(publication=publication):
+                draft["claims"][0]["subject"] = f"{publication}的导流阀"
+                self.assertTrue(wf.check_reading(record, draft)["text_complete"])
+
+    def test_reading_fields_reject_unrelated_subject_and_other_publications(self):
+        record = self.record()
+        del record["record_sha256"]
+        record["publication"] = "CN199999900A"
+        record["record_sha256"] = wf.fingerprint(record)
+        draft = self.draft(record)
+        draft["claims"][0]["subject"] = "ＣＮ １９９９９９９００ Ａ 的导流阀"
+        result = wf.check_reading(record, draft)
+        self.assertTrue(result["text_complete"], result)
+        for field, key, index, value, missing in (
+            ("claims", "subject", 0, "木质家具的铰链", [1]),
+            ("claims", "subject", 0, "CN199999901A的导流阀", [1]),
+            ("claims", "subject", 0, "CN199999901 的导流阀", [1]),
+            ("claims", "subject", 0, "ＣＮ－１９９９９９９０１－Ａ 的导流阀", [1]),
+            ("claims", "subject", 0, "WO 2099/999999 A1的导流阀", [1]),
+            ("claims", "features", 0, "CN199999901A的阀体和进水腔", [1]),
+            ("claims", "relation", 0, "CN199999901A的阀体的孔与进水腔连通", [1]),
+            ("claims", "addition", 1, "CN199999901A在导孔里加装可拆换滤片", [2]),
+            ("sections", "finding", 0, "CN199999901A适用于小型供水系统", ["S1"]),
+        ):
+            with self.subTest(key=key, value=value):
+                altered = deepcopy(draft)
+                altered[field][index][key] = value
+                result = wf.check_reading(record, altered)
+                self.assertFalse(result["text_complete"])
+                self.assertEqual(result[f"missing_{field}"], missing)
 
 
 if __name__ == "__main__":

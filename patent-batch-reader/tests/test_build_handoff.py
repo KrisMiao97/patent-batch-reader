@@ -117,7 +117,7 @@ def run_cli_in_batch(test, script, *args, **kwargs):
 class HandoffCoverageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
         self.source = self.root / "source.txt"
         text = "[1] 风机运行时气体经过过滤件。\n[2] 申请人声称减少烟雾。\n"

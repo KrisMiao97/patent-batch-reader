@@ -19,6 +19,8 @@ DIMENSIONS = {
     "independent_review": {"unknown", "pending", "complete", "needs_revision"},
 }
 NOTE = "检查记录与版本一致性，不证明实际阅读、图像核验或语义正确。"
+REVIEW_MODES = ("economy", "standard", "strict")
+REVIEW_PLAN_VERSION = 1
 
 
 def digest_bytes(raw):
@@ -82,14 +84,36 @@ def reject_reparse_ancestors(path):
             raise ValueError(f"symlink/junction or other reparse point not allowed: {component}")
 
 
+def _physical_ancestors(path: Path):
+    for ancestor in (path, *path.parents):
+        try:
+            info = ancestor.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        yield (info.st_dev, info.st_ino), path.parts[len(ancestor.parts):]
+
+
+def path_is_within(path: Path, roots) -> bool:
+    """Compare existing ancestors by identity, even when the destination does not exist."""
+    ancestors = tuple(_physical_ancestors(path))
+    for root in roots:
+        anchor = next(_physical_ancestors(root), None)
+        if anchor is None:
+            continue
+        identity, suffix = anchor
+        # A missing protected path can still be addressed by its name under a shared ancestor.
+        if any(key == identity and parts[:len(suffix)] == suffix for key, parts in ancestors):
+            return True
+    return False
+
+
 def ensure_outside_skill_dir(path):
-    """Reject lexical and resolved writes into the running skill, including aliases."""
+    """Reject writes into the running skill, including physical aliases."""
     path = lexical_path(path)
     absolute = Path(os.path.abspath(path))
-    roots = {SKILL_DIR, Path(__file__).absolute().parents[1]}
-    if any(absolute.is_relative_to(root) or path.resolve().is_relative_to(root) for root in roots):
-        raise ValueError("output must be outside the skill directory")
     reject_reparse_ancestors(path)
+    if path_is_within(absolute, (SKILL_DIR, Path(__file__).absolute().parents[1])):
+        raise ValueError("output must be outside the skill directory")
     return absolute
 
 
@@ -952,3 +976,546 @@ def resume(manifest, task_id, checkpoint_path, task_type=None):
             "issues": problems,
             "next_action": "先核对变化并修订工作态" if changes or problems else "从记录位置接续，按需要回查前文",
             "note": "只输出本篇恢复材料入口；不加载全部历史正文，不将工作态当最终结论。"}
+
+
+_CLAIM_LAYOUT = str.maketrans({
+    **{code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)},
+    **dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n"),
+    ord("\ufe52"): ".", ord("\ufe55"): ":", ord("\ufe5a"): ")",
+})
+_CLAIM_SPACES = re.compile(r"[^\S\n]|\ufeff")
+_CLAIM_MARK = re.compile(
+    r"(?:\A|(?<=[\n 。！？；;:!?])|(?<=\.)(?<![0-9]\.))"
+    r"(?:\( *([0-9]+) *\)|([0-9]+) *([.、:)])|([0-9]+)(?=[ \n]|$))"
+)
+_CLAIM_HEADER = re.compile(r"(?:权\s*利\s*要\s*求(?:\s*书)?|claims)[:：]?", re.IGNORECASE)
+_CLAIM_SENTENCE_END = frozenset("。！？.!?")
+_CLAIM_UNIT = (
+    r"毫米|厘米|千米|微米|纳米|米|毫克|千克|克|毫升|升|度|秒|分钟|小时"
+    r"|倍|个|次|mm|cm|km|[μu]m|nm|m|kg|mg|g|mL|L|%|°C|°|kHz|Hz|MPa|kPa|Pa"
+)
+_QUANTITY_END = r"\s*(?=$|\.(?:\s|$)|[,;:!?。！？)\]、±+×÷~–—<>=]|的|为|时|至|到|以上|以下|之间)"
+_UNIT_TAIL = re.compile(rf"(?:{_CLAIM_UNIT}){_QUANTITY_END}")
+_DECIMAL_TAIL = re.compile(
+    rf"[0-9]+(?:\.[0-9]+)*(?:\s*(?:{_CLAIM_UNIT}))?{_QUANTITY_END}"
+)
+_REFERENCE_NAKED_NUMBER = r"第?\s*[0-9]+(?:\s*项)?\s*"
+_REFERENCE_NUMBER = rf"(?:权利要求\s*)?{_REFERENCE_NAKED_NUMBER}"
+_REFERENCE_JOIN = r"(?:[,、]|或(?:者)?|以及|及|和)"
+_REFERENCE_RANGE = r"[-—–−~至到]"
+_REFERENCE_TERM = rf"{_REFERENCE_NUMBER}(?:{_REFERENCE_RANGE}\s*{_REFERENCE_NUMBER})?"
+_REFERENCE_TERMS = rf"(?P<terms>{_REFERENCE_TERM}(?:{_REFERENCE_JOIN}\s*{_REFERENCE_TERM})*)"
+_REFERENCE_SELECTION = r"(?:任(?:意|选|取|何)?[一1]\s*(?:项(?:\s*权利要求)?|权利要求|个)?|任选其一|之一)"
+_REFERENCE_CHOICE = rf"(?:中(?:\s*的)?)?\s*(?:{_REFERENCE_SELECTION}\s*)?"
+_REFERENCE_PREDICATE = r"所(?:述|记载|限定|定义|界定)"
+_CLAIM_REFERENCE = re.compile(
+    r"(?:根据|如|按照|依照|依据|按)?\s*权利要求\s*"
+    rf"{_REFERENCE_TERMS}{_REFERENCE_CHOICE}"
+)
+_CLAIM_REFERENCE_END = re.compile(
+    rf"(?:{_REFERENCE_PREDICATE}|记载|限定)\s*(?:的\s*)?|的\s*|[,;:]\s*(?=其|所述)"
+)
+# Associated alternatives can share the final predicate. Leave the next group for the mention scan to verify.
+_ASSOCIATED_REFERENCE = re.compile(
+    rf"权利要求\s*{_REFERENCE_TERMS}{_REFERENCE_CHOICE}(?:{_REFERENCE_PREDICATE}|(?=或(?:者)?\s*权利要求))"
+)
+_INDEPENDENT_OPEN = re.compile(r"(?:一种|一项|一套|一组|用于|A\s|An\s)", re.IGNORECASE)
+_BARE_INDEPENDENT_OPEN = re.compile(
+    r"[^,;:.!?。]*(?:组件|设备|方法|装置|系统|机构|结构|模块|材料|组合物|制品|电路|介质|程序|终端|部件|单元)"
+    r"\s*,\s*(?:所述[^,;:。]{1,30}?)?(?:包括|包含|具有|设有|由|其特征在于|能够|用于|应用于)"
+)
+_DEPENDENT_OPEN = re.compile(r"(?:根据|如|依照|依赖|按照|依据|按|权利要求)")
+_CLAIM_MENTION = re.compile(
+    r"权\s*利\s*(?:要\s*求|(?=(?:第\s*)?[0-9]))|权\s*要\s*求(?=\s*[0-9])|\bclaims?\s+[0-9]",
+    re.IGNORECASE,
+)
+_REFERENCE_MENTION = re.compile(
+    rf"{_CLAIM_MENTION.pattern}|{_REFERENCE_JOIN}\s*{_REFERENCE_NAKED_NUMBER}"
+    rf"(?:{_REFERENCE_RANGE}\s*{_REFERENCE_NAKED_NUMBER})?"
+    rf"(?={_REFERENCE_CHOICE}(?:{_REFERENCE_PREDICATE}|述|记载|限定)"
+    rf"|(?:中(?:\s*的)?)?\s*{_REFERENCE_SELECTION}|中\s*(?:任|第|[,;:。.]|$)"
+    r"|(?:以|之)[前后上下]\s*(?:若干项|第)|等(?:若干)?权项)",
+    re.IGNORECASE,
+)
+# Keep the versionless prose recognizer aligned with materials.BATCH_COUNTRIES.
+# materials imports this module; the jurisdiction regression test checks both without a reverse import.
+_PUBLICATION_OFFICES = (
+    r"AT|AU|BE|BR|CA|CH|CN|DE|DK|EA|EP|ES|FI|FR|GB|HK|HU|IE|IL|IN|IT|JP|KR|LU"
+    r"|MX|NL|NO|NZ|PL|PT|RU|SE|SG|TW|US|WO|ZA"
+)
+_PUBLICATION_DIGITS = r"[ \t-]*[0-9](?:(?:[ \t]*[./,-][ \t]*|[ \t]+)?[0-9]){4,15}"
+_PUBLICATION_MENTION = re.compile(
+    rf"(?<![A-Z0-9])(?:[A-Z]{{2}}{_PUBLICATION_DIGITS}[ \t-]*[A-Z][0-9]?"
+    rf"|(?:{_PUBLICATION_OFFICES}){_PUBLICATION_DIGITS}"
+    rf"|(?:{_PUBLICATION_OFFICES})[0-9]+(?:[A-Z][0-9]?)?"
+    r"|US[ \t-]*D[0-9]+(?:[ \t-]*S[0-9]?)?)(?![A-Z0-9])",
+    re.ASCII | re.IGNORECASE,
+)
+_PUBLICATION_KIND_SUFFIX = re.compile(r"(?<=[0-9])[a-z][0-9]?$")
+_DESCRIPTION_HEADING = re.compile(
+    r"(?:\A|(?<=[\r\n。！？；.!?]))[ \t\u3000\ufeff]*"
+    r"(?:技术领域|背景技术|发明内容|实用新型内容|附图说明|具体实施方式|具体实施例"
+    r"|实施方式\s*[0-9０-９一二三四五六七八九十]+|实施例\s*[0-9０-９一二三四五六七八九十]+)"
+    r"(?=[:：\s]|本(?:发明|实用新型|申请|实施例)|如图|现有|\Z)"
+)
+_SENTENCE_END = re.compile(r"[。！？!?；;]+[”’」』）】)]*|(?<!\d)\.(?!\S)|\r\n|[\r\n]")
+_SECTION_GROUP_SIZE = 800
+_TRUNCATION = re.compile(r"(?:\[\s*(?:截断|truncated)\s*\]|……|\.{3})\s*\Z", re.IGNORECASE)
+_BATCH_IDENTITY = ("task_id", "run_id", "generation", "record_sha256")
+_CLAIM_DRAFT_FIELDS = {
+    "independent": ("subject", "features", "relation"),
+    "dependent": ("addition",),
+}
+_VAGUE_FINDING = re.compile(
+    r"(?:无|略|无内容|无具体内容|同上|参见(?:原文|上文|说明书|权利要求\d*)|"
+    r"详见(?:原文|上文|说明书)|已(?:读|阅读|核实|检查)(?:完毕)?|待(?:核|核对|确认|补充|定|续)|"
+    r"未(?:知|提供|填写|提及)|占位|略述|内容略|不详|"
+    r"(?:存在|包含|描述|有|采用|包括)?(?:相关|上述|相应|具体)?(?:技术特征|技术方案|技术内容|结构关系|"
+    r"技术领域|背景技术|发明内容|实用新型内容|实施方式|实施例|附图说明|"
+    r"进一步限定|新增内容|必要特征|实质理解|实质发现)|如(?:下|上|原文)所述|"
+    r"tbd|todo|xxx+|na|none|unknown|pending|placeholder|seetext|seeabove|sameasabove)"
+)
+_QUOTE_INTRO = re.compile(r"^(?:原文(?:记载|表明|显示|称|为|提到|指出)|引文|引用原文)")
+_GENERIC_READING_TERMS = re.compile(
+    r"本发明|本申请|(?:本|该|此)?(?:装置|设备|方法|系统)|所述|上述|相关|技术方案|技术特征|技术内容|其特征在于|"
+    r"包括|包含|具有|用于|设置|进行|能够|采用|提供|一个|一种|权利\s*要求|关联|引用"
+)
+_READING_WORD = re.compile(r"[\u3400-\u9fff]+|[^\W_\u3400-\u9fff]+")
+_GENERIC_ENGLISH_WORDS = frozenset({
+    "an", "and", "apparatus", "are", "as", "at", "be", "by", "can", "claim", "comprises", "comprising",
+    "device", "for", "from", "has", "in", "includes", "into", "invention", "is", "it", "method", "of",
+    "on", "or", "said", "system", "that", "the", "this", "to", "with",
+})
+
+
+def _reference_numbers(terms: str, number: int, counts: Counter[int]) -> set[int] | None:
+    numbers: set[int] = set()
+    for term in re.split(_REFERENCE_JOIN, terms):
+        digits = [value.lstrip("0") or "0" for value in re.findall(r"[0-9]+", term)]
+        if any(len(value) > len(str(number)) for value in digits):
+            return None
+        first, last = int(digits[0]), int(digits[-1])
+        if not 0 < first <= last < number or last - first + 1 > len(counts):
+            return None
+        for target in range(first, last + 1):
+            if counts.get(target) != 1 or target in numbers:
+                return None
+            numbers.add(target)
+    return numbers
+
+
+def _associated_references(body: str, number: int, counts: Counter[int], start: int) -> list[int] | None:
+    """Every mention must belong to a complete, unambiguous citation in this claim."""
+    numbers: set[int] = set()
+    parsed_end = start
+    for mention in _REFERENCE_MENTION.finditer(body, start):
+        if mention.start() < parsed_end:
+            continue
+        reference = _ASSOCIATED_REFERENCE.match(body, mention.start())
+        targets = _reference_numbers(reference["terms"], number, counts) if reference else None
+        if not targets or reference is None:
+            return None
+        numbers.update(targets)
+        parsed_end = reference.end()
+    return sorted(numbers) if numbers else None
+
+
+def _reference_review_notice(entry: dict) -> str:
+    if entry["kind"] == "dependent":
+        return f"权利要求 {entry['number']} 的后文关联被引项待核，请人工核对原文"
+    return f"权利要求 {entry['number']} 以独立对象起句，关联被引项及权项类型待核，请人工核对原文"
+
+
+def _claim_body(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+def _claim_marks(text: str, issues: list[str]) -> list[tuple[int, int, int]]:
+    # Each translation preserves code-point length, including both halves of CRLF.
+    view = _CLAIM_SPACES.sub(" ", text.translate(_CLAIM_LAYOUT))
+    marks: list[tuple[int, int, int]] = []
+    step_number = 0
+    citation_end = 0
+    max_number_digits = len(str(len(view)))
+    candidates = list(_CLAIM_MARK.finditer(view))
+    for index, match in enumerate(candidates):
+        if match.start() < citation_end:
+            continue
+        digits = (match[1] or match[2] or match[4]).lstrip("0")
+        boundary = match.start()
+        while boundary > 0 and view[boundary - 1] == " ":
+            boundary -= 1
+        line_start = boundary == 0 or view[boundary - 1] == "\n"
+        before = boundary
+        while before > 0 and view[before - 1] in " \n":
+            before -= 1
+        left = view[before - 1:before]
+        sentence_start = left in _CLAIM_SENTENCE_END
+        body_start = match.end()
+        while body_start < len(view) and view[body_start] in " \n":
+            body_start += 1
+        plain = match[4] is not None
+        if plain and marks and match.start() == marks[-1][2] and not line_start:
+            # A spaced number at the start of this claim's subject is part of that subject.
+            continue
+        # Bound the look-ahead used to distinguish a heading from a number in prose.
+        # Recognition here is provisional; _plan_claims checks the full original range.
+        head_end = min(body_start + 512, len(view))
+        claim_open = (
+            _INDEPENDENT_OPEN.match(view, body_start, head_end)
+            or _BARE_INDEPENDENT_OPEN.match(view, body_start, head_end)
+            or (_DEPENDENT_OPEN.match(view, body_start, head_end) and _CLAIM_MENTION.search(view, body_start, head_end))
+        )
+        digit_initial = view[body_start:body_start + 1].isdecimal()
+        decimal_form = match[3] == "." and body_start == match.end() and digit_initial
+        next_number = bool(marks) and digits == str(marks[-1][0] + 1)
+        end = candidates[index + 1].start() if index + 1 < len(candidates) else len(view)
+        if marks and not sentence_start and (
+            (decimal_form and _DECIMAL_TAIL.match(view, body_start, end))
+            or (plain and _UNIT_TAIL.match(view, body_start, end))
+        ):
+            continue
+        if marks and not claim_open and not decimal_form:
+            starts_steps = left == ":" and digits == "1"
+            continues_steps = step_number and digits == str(step_number + 1)
+            if starts_steps or (continues_steps and not (sentence_start and digit_initial)):
+                step_number = int(digits)
+                continue
+        if not line_start and not claim_open:
+            after_sentence = sentence_start and (digit_initial or 0 < len(digits) <= max_number_digits)
+            if not marks or not (after_sentence or digit_initial and next_number):
+                continue
+            issues.append(f"同行权利要求编号 {digits} 的起句不明确，请核对原文")
+        # More digits than can identify any claim within the available text.
+        if not digits or len(digits) > max_number_digits:
+            issues.append("发现无法识别的权利要求编号，请回查原文")
+            continue
+        step_number = 0
+        marks.append((int(digits), boundary, body_start))
+        # Numerals in a complete dependent opening belong to its reference list,
+        # even when the source wraps a parent number onto a line of its own.
+        opening = _CLAIM_REFERENCE.match(view, body_start)
+        tail = _CLAIM_REFERENCE_END.match(view, opening.end()) if opening else None
+        if tail:
+            citation_end = tail.end()
+    return marks
+
+
+def _plan_claims(text: str, issues: list[str]) -> list[dict]:
+    marks = _claim_marks(text, issues)
+    if not marks:
+        issues.append("缺少可定位的权利要求，请核对原文")
+        return []
+
+    prefix = text[:marks[0][1]].strip().lstrip("\ufeff").strip()
+    if prefix and _CLAIM_HEADER.fullmatch(prefix) is None:
+        issues.append("首个编号前有未归属的权利要求文字，请核对原文")
+    counts = Counter(number for number, _, _ in marks)
+    claims = []
+    previous = 0
+    for index, (number, marker_start, body_start) in enumerate(marks):
+        end = marks[index + 1][1] if index + 1 < len(marks) else len(text)
+        entry = {"number": number, "start": marker_start if index else 0, "end": end, "kind": "unknown"}
+        claims.append(entry)
+        body = _claim_body(text[body_start:end])
+        if number > previous + 1:
+            issues.append(f"权利要求编号在 {previous} 与 {number} 之间有缺口，请核对原文")
+        elif number < previous:
+            issues.append(f"权利要求 {number} 编号倒序，请核对原文")
+        previous = max(previous, number)
+        if counts[number] > 1:
+            issues.append(f"权利要求 {number} 编号重复，请核对原文")
+            continue
+        reference_start = 0
+        if _DEPENDENT_OPEN.match(body):
+            opening = _CLAIM_REFERENCE.match(body)
+            parents = _reference_numbers(opening["terms"], number, counts) if opening else None
+            # Parse the longest citation before looking for a predicate or a feature clause.
+            # A comma inside an unfinished list must not act as the end of the opening.
+            tail = _CLAIM_REFERENCE_END.match(body, opening.end()) if opening else None
+            if not parents or tail is None or not any(char.isalnum() for char in body[tail.end():]):
+                issues.append(f"权利要求 {number} 的引用项或从属范围不明确，请人工核对")
+                continue
+            entry.update(kind="dependent", parents=sorted(parents))
+            reference_start = tail.end()
+        elif _INDEPENDENT_OPEN.match(body) or _BARE_INDEPENDENT_OPEN.match(body):
+            entry["kind"] = "independent"
+        else:
+            issues.append(f"权利要求 {number} 的独立或从属类型不明确，请人工核对")
+            continue
+        if _REFERENCE_MENTION.search(body, reference_start):
+            entry["reference_pending"] = True
+            entry["references"] = _associated_references(body, number, counts, reference_start)
+    return claims
+
+
+def _plan_sections(text: str, issues: list[str]) -> list[dict]:
+    if not text.strip().strip("\ufeff").strip():
+        issues.append("缺少可定位的说明书，请核对原文")
+        return []
+    headings = list(_DESCRIPTION_HEADING.finditer(text))
+    starts = [0]
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        if heading.start() and text[heading.end():end].strip(" :：\r\n\t\u3000"):
+            starts.append(heading.start())
+    starts.append(len(text))
+    # Keep a cover title or leading blank lines together with the first substantive chapter.
+    prefix = _DESCRIPTION_HEADING.sub("", text[:starts[1]]).strip(" \ufeff\r\n\t\u3000:：")
+    if len(starts) > 2 and (not prefix or prefix in {"说明书", "说明书正文", "发明说明书"}):
+        del starts[1]
+    sections = []
+    for index, end in enumerate(starts[1:]):
+        start = starts[index]
+        for match in _SENTENCE_END.finditer(text, start, end):
+            boundary = match.end()
+            if boundary - start >= _SECTION_GROUP_SIZE and end - boundary >= _SECTION_GROUP_SIZE // 2:
+                sections.append({"id": f"S{len(sections) + 1}", "start": start, "end": boundary})
+                start = boundary
+        sections.append({"id": f"S{len(sections) + 1}", "start": start, "end": end})
+    return sections
+
+
+def _derive_reading_plan(record: object) -> dict:
+    issues: list[str] = []
+    plan = {"claims": [], "sections": [], "issues": issues}
+    if not isinstance(record, dict):
+        issues.append("原件记录必须是 JSON 对象")
+        return plan
+    if record.get("kind", "technical") != "technical":
+        issues.append("本篇未确认为技术文献，请核对材料分类")
+        return plan
+
+    for field, label in (("claims", "权利要求"), ("description", "说明书")):
+        source = record.get(field)
+        if not isinstance(source, str):
+            issues.append(f"{label}原文必须是字符串")
+        elif _TRUNCATION.search(source):
+            issues.append(f"{label}末尾有截断迹象，请核对原件")
+    claims, description = record.get("claims"), record.get("description")
+    if isinstance(claims, str):
+        plan["claims"] = _plan_claims(claims, issues)
+    if isinstance(description, str):
+        plan["sections"] = _plan_sections(description, issues)
+    return plan
+
+
+def reading_plan(record: object) -> dict:
+    """Return source ranges and review notices, with associated reference answers kept internal."""
+    plan = _derive_reading_plan(record)
+    for entry in plan["claims"]:
+        if entry.get("reference_pending"):
+            entry["reference_verifiable"] = entry.pop("references") is not None
+            plan["issues"].append(_reference_review_notice(entry))
+    return plan
+
+
+def review_reasons(record: dict) -> list[str]:
+    """Derive mandatory review reasons from the original, before any draft exists."""
+    plan = _derive_reading_plan(record)
+    return list(dict.fromkeys([
+        *record["warnings"], *plan["issues"],
+        *(_reference_review_notice(entry) for entry in plan["claims"]
+          if entry.get("reference_pending") and entry["references"] is None),
+    ]))
+
+
+def batch_review_plan(entries, originals, policy, additions, *, complete, host_snapshot_valid=True):
+    base = {task_id: review_reasons(record) for task_id, record in originals.items()}
+    mode = policy["mode"]
+    sampled = set()
+    if mode == "standard" and complete:
+        pool = [task_id for task_id, reasons in base.items() if not reasons]
+        pool.sort(key=lambda task_id: (fingerprint([policy["seed"], task_id]), task_id))
+        sampled.update(pool[:(len(pool) + 9) // 10])
+    complete = complete and host_snapshot_valid
+    registered = {row["task_id"]: row["reason"] for row in policy["required"]}
+    added = {row["task_id"]: row["reason"] for row in additions}
+    tasks = {}
+    for entry in entries:
+        task_id = entry["task_id"]
+        if entry["kind"] != "technical":
+            continue
+        reasons = base.get(task_id, [])
+        mandatory = bool(reasons) or mode == "strict"
+        selected = mandatory or task_id in sampled or task_id in registered or task_id in added
+        tasks[task_id] = {
+            "publication": entry["publication"], "mandatory": mandatory, "sampled": task_id in sampled,
+            "registered": registered.get(task_id), "added": added.get(task_id),
+            "selected": selected if complete or selected else None,
+            "reasons": [*(["严格模式逐件复核"] if mode == "strict" else []), *reasons,
+                        *(["标准模式固定样本"] if task_id in sampled else []),
+                        *([registered[task_id]] if task_id in registered else []),
+                        *([added[task_id]] if task_id in added else []),
+                        *(["本件原文暂无必审信号"] if complete and not selected else [])],
+        }
+    return {"mode": mode, "version": policy["version"], "revision": len(additions), "complete": complete,
+            "planned_count": sum(row["selected"] is True for row in tasks.values()) if complete else None,
+            "tasks": tasks}
+
+
+def _valid_batch_draft(record: object, draft: object, issues: list[str]) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if (not all(isinstance(record.get(key), str) and record[key].strip()
+                for key in ("task_id", "run_id", "record_sha256"))
+            or type(record.get("generation")) is not int or record["generation"] < 1):
+        issues.append("原件记录的任务、运行、代次或指纹不合法")
+        return False
+    try:
+        actual = fingerprint({key: value for key, value in record.items() if key != "record_sha256"})
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        issues.append("原件记录不能计算指纹")
+        return False
+    if actual != record["record_sha256"]:
+        issues.append("原件记录与其指纹不符")
+        return False
+    if draft is None:
+        return False
+    if not isinstance(draft, dict) or set(draft) != {*_BATCH_IDENTITY, "claims", "sections"}:
+        issues.append("草稿必须包含任务绑定和两类条目，不接受自行声明的完成或核验状态")
+        return False
+    if any(type(draft[key]) is not type(record[key]) or draft[key] != record[key] for key in _BATCH_IDENTITY):
+        issues.append("草稿的任务、运行、代次或原件指纹不符")
+        return False
+    return True
+
+
+def _draft_entries(value: object, key: str, expected: set, label: str, issues: list[str]) -> dict:
+    if not isinstance(value, list):
+        issues.append(f"{label}草稿条目必须是数组")
+        return {}
+    key_type = int if key == "number" else str
+    candidates: dict = defaultdict(list)
+    for index, row in enumerate(value, start=1):
+        if not isinstance(row, dict) or type(row.get(key)) is not key_type or row[key] not in expected:
+            issues.append(f"{label}草稿第 {index} 条编号无效或越界")
+        else:
+            candidates[row[key]].append(row)
+    entries = {}
+    for identity, matches in candidates.items():
+        if len(matches) > 1:
+            issues.append(f"{label} {identity} 草稿条目重复")
+        else:
+            entries[identity] = matches[0]
+    return entries
+
+
+def _normalized_finding(value: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFKC", value).casefold() if char.isalnum())
+
+
+def _reading_terms(value: str) -> set[str]:
+    """Use adjacent Han characters and words as traceable vocabulary, without inferring meaning."""
+    text = _GENERIC_READING_TERMS.sub(" ", unicodedata.normalize("NFKC", value).casefold())
+    terms = set()
+    for word in _READING_WORD.findall(text):
+        if "\u3400" <= word[0] <= "\u9fff":
+            terms.update(word[index:index + 2] for index in range(len(word) - 1))
+        elif len(word) >= 2 and word not in _GENERIC_ENGLISH_WORDS and any(char.isalpha() for char in word):
+            terms.add(word)
+    return terms
+
+
+def _validated_entry(row: dict, entry: dict, source: str, publications: set[str]) -> tuple[tuple[str, ...], str]:
+    """Check one entry's schema, local evidence and basic substance, without judging technical truth."""
+    claim = "number" in entry
+    kind = entry["kind"] if claim else "section"
+    if claim and row.get("kind") != kind:
+        return (), "独立或从属类型与原文不符"
+    fields = _CLAIM_DRAFT_FIELDS[kind] if claim else ("finding",)
+    keys = {*fields, "quote"}
+    keys.update(("number", "kind") if claim else ("id",))
+    reference_fields = []
+    if kind == "dependent":
+        reference_fields.append("parents")
+    if entry.get("reference_pending"):
+        if entry["references"] is None:
+            return (), "原文关联引用无法唯一核实"
+        reference_fields.append("references")
+    keys.update(reference_fields)
+    if set(row) != keys:
+        return (), "字段缺失或包含不允许的字段"
+    for reference_field in reference_fields:
+        submitted = row[reference_field]
+        if (not isinstance(submitted, list) or any(type(number) is not int for number in submitted)
+                or sorted(submitted) != entry[reference_field]):
+            return (), "被引权利要求编号与原文不符"
+    quote = row["quote"]
+    evidence = _normalized_finding(quote) if isinstance(quote, str) else ""
+    if (not isinstance(quote, str) or len(evidence) < 4 or not any(char.isalpha() for char in evidence)
+            or _CLAIM_HEADER.fullmatch(quote.strip().rstrip(":："))
+            or _DESCRIPTION_HEADING.fullmatch(quote.strip().rstrip(":："))):
+        return (), "引文必须是有内容的原文片段"
+    local_start, local_end = entry["start"], entry["end"]
+    first = source.find(quote, local_start, local_end)
+    if first < 0 or source.find(quote, first + 1, local_end) >= 0:
+        return (), "引文须在本条区间内连续且唯一出现"
+    findings = []
+    content_terms = []
+    for field in fields:
+        value = row[field]
+        normalized = _QUOTE_INTRO.sub("", _normalized_finding(value)) if isinstance(value, str) else ""
+        if (len(normalized) < (1 if field == "subject" else 3)
+                or not any(char.isalpha() for char in normalized)
+                or _VAGUE_FINDING.fullmatch(normalized)):
+            return (), f"{field} 需要填写实质内容"
+        prose = unicodedata.normalize("NFKC", value)
+        if any(_normalized_finding(match[0]) not in publications for match in _PUBLICATION_MENTION.finditer(prose)):
+            return (), f"{field} 引用了与本篇不符的公开号"
+        findings.append(normalized)
+        content_terms.append(_reading_terms(_PUBLICATION_MENTION.sub(" ", prose)))
+    if len(findings) != len(set(findings)) or evidence in findings or "".join(findings) == evidence:
+        return (), "需填写各字段的实质理解，不能单靠重复文字或引文"
+    evidence_terms = _reading_terms(quote)
+    feature_terms = content_terms[1:] if kind == "independent" else content_terms
+    if not any(evidence_terms & terms for terms in feature_terms):
+        return (), "归纳须保留与引文呼应的具体术语"
+    if kind == "independent":
+        source_terms = _reading_terms(source[local_start:local_end])
+        if any(not source_terms & terms for terms in content_terms):
+            return (), "主体、必要特征和关系都须对应本项原文的具体术语"
+    return tuple(findings), ""
+
+
+def check_reading(record: object, draft: object = None) -> dict:
+    """Recompute text coverage from bound source ranges. No draft attests figures or independent review."""
+    plan = _derive_reading_plan(record)
+    issues = plan["issues"].copy()
+    missing_claims: list[int] = []
+    missing_sections: list[str] = []
+    next_entry = None
+    usable = _valid_batch_draft(record, draft, issues)
+    publication = record.get("publication") if isinstance(record, dict) else None
+    publication_key = _normalized_finding(publication) if isinstance(publication, str) else ""
+    publications = {publication_key, _PUBLICATION_KIND_SUFFIX.sub("", publication_key)}
+    seen: set[tuple[str, ...]] = set()
+    for field, source_field, key, entry_kind, label, missing in (
+        ("claims", "claims", "number", "claim", "权利要求", missing_claims),
+        ("sections", "description", "id", "section", "说明书", missing_sections),
+    ):
+        planned = plan[field]
+        entries = {}
+        if usable and isinstance(draft, dict):
+            entries = _draft_entries(draft[field], key, {item[key] for item in planned}, label, issues)
+        source = record.get(source_field, "") if isinstance(record, dict) else ""
+        for entry in planned:
+            identity = entry[key]
+            if identity in entries and entry.get("kind") != "unknown":
+                signature, error = _validated_entry(entries[identity], entry, source, publications)
+                if not error and signature in seen:
+                    error = "归纳与前面条目重复，请按本条实际内容归纳"
+                if not error:
+                    seen.add(signature)
+                    continue
+                issues.append(f"{label} {identity} {error}")
+            if entry.get("reference_pending"):
+                issues.append(_reference_review_notice(entry))
+            if identity not in missing:
+                missing.append(identity)
+            if next_entry is None:
+                entry_position = {key: identity, "start": entry["start"], "end": entry["end"]}
+                next_entry = {"kind": entry_kind, **entry_position}
+    text_complete = bool(usable and not issues and not missing_claims and not missing_sections)
+    return {"text_complete": text_complete, "issues": issues, "missing_claims": missing_claims,
+            "missing_sections": missing_sections, "next_entry": next_entry, "figures": "pending"}

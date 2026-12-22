@@ -1,6 +1,6 @@
 # 工具用法与兼容性
 
-核心使用 Python 3.10+ 标准库。预检和渲染各自探测已装后端，不自动安装、OCR 或调用模型。[共用底线](../SKILL.md#所有任务共同遵守)
+Python 3.10+ 标准库；预检和渲染只探已装后端。
 
 ## 读写边界与命令
 
@@ -26,17 +26,19 @@
 
 ## 规模预览与建清单
 
-只统计授权范围内的候选原件。超过 10 份，或已知 PDF 物理页数合计超过 300 页，即触发；两项均未超过才不因规模停。11 份或已知合计 301 页即触发；超过 10 份不探页，其余有界探查 PDF 物理页，不能确认的记“页数未知”，不得当 0 页或已完成。仅明示“全量直接跑”“无需确认”“不必预览直接全读”或确在已有清单上断点续读可免停；仅给文件夹路径、列文件、泛称“批量阅读”“总结核心方案”不豁免。`scope-preview` 返回 `requires_confirmation: true` 且不豁免时，必须立刻停止，不得调用 `preflight`、提取全文或派发初读；用已有结果交《目录与标题/申请线索聚类预览》，等待用户确认范围、深度与分批。全读不授予并行，并行另需授权、上限和宿主能力。
+只计授权原件，表格按文献行计。超过 10 份，或已知 PDF 物理页数合计超过 300 页，即触发；两项均未超过才不因规模停。11 份或 301 页即触发。超过 10 份不探页，探查失败记页数未知。仅明示“全量直接跑”“无需确认”“不必预览直接全读”或已有清单真实断点续读可免停；只给文件夹路径、泛称“总结核心方案”不豁免。`scope-preview` 返回 `requires_confirmation: true` 且不豁免时，必须立刻停止，不得调用 `preflight`、提取全文或派发初读；交目录及标题/申请线索预览，等待用户确认范围、深度与分批。全读不授予并行。
 
-预览不哈希、不提正文。扫描 PDF、DOC、DOCX、TXT、MD，跳过输出/缓存/评测、工作目录与辅助笔记。三种目录扫描均跳过 `~$*`、`.~lock.*`。仅 `scope-preview` 和 `init-manifest` 可显式纳入受支持的锁文件并提示。`inventory` 只收目录，传文件退 2。仅探 ≤16 MiB 的 PDF，失败标未知。`possible_application_number_groups` 仅按完整显式 CN 申请号提示同一申请，有号种、国别或校验位歧义则排除；不合并原件或改分母。
+表格预览先提行数与身份；传统原件跳过输出、缓存、评测、辅件及锁文件。`scope-preview` 和 `init-manifest` 可显式纳入受支持的锁文件并提示。PDF 仅探 ≤16 MiB，失败记未知。完整 CN 申请号分组仅供同申请线索。
 
-`init-manifest` 可填 `--question`、`--scope`、`--instructions-version`。拒绝重解析点、重复输入、无件、读错或 Windows 跨盘相对路径，退 2 且不写部分清单。路径 ID 稳定并保留 Unicode 物理差异。初始待办，未知上下文为 `null`，依赖不全。
+批读直接识别 XLSX、CSV、TSV。普通 BIFF8 XLS 需可选的只读 `xlrd`，也可另存为 XLSX。JSON、XML、HTML 只识别明确的专利记录或表格结构。结构、表头或文献身份识别不清时须列缺口，不能当作零篇。
+
+`init-manifest` 可填 `--question`、`--scope`、`--instructions-version`。拒绝链接、重复、无件、读错或 Windows 跨盘相对路径；失败不写清单。旧上下文未知为 `null`。
 
 ## 材料预检与缓存
 
 `--backend auto|pypdf|pymupdf|pypdfium2`：auto 依序试，仅模块未装才回退。TXT/MD 去 BOM 保留换行。外转 DOC 保持源目录只读，转换到独立目录，逐件登记源/产物 SHA-256 与转换器版本。Office COM 保留受保护视图、禁宏与外链防护；遇阻记缺口，逐件独立实例，仅清理本次进程。
 
-缓存含文字、定位、图片和清单，核文件集合与指纹，发布、命中及竞态复核原件。物理页非印刷页，XML 段非官方段。`notices` 含纯版式页眉页脚，不单独退 1。实质文字、编号、图、未知结构及脚注、尾注、批注进 `warnings` 退 1。新 DOCX 独立缓存，旧目录可校验，缺项留未知。坏缓存不覆盖。`locator.json` 的 `image_anchors` 只列媒体、出处及段位；邻文仅供回查。
+缓存核文字、定位、图片、清单和原件指纹。转换或 OCR 结果须另核来源和对应原文位置。页眉页脚进 `notices`；实质遗漏进 `warnings` 退 1。物理页非印刷页，XML 段非官方段；图片锚点仅供回查。旧缓存可校验，坏缓存不覆盖。
 
 硬上限：原件或展开 DOCX 128 MiB、PDF 1000 页、可检查单页流 16 MiB、文本 16 MiB、图片 512 张及 64 MiB，PDF 图像 1600 万像素且每边 ≤16384。DOCX 限成员、节点、深度、段落和引用，拒绝 DTD/实体。`--max-pages`、`--max-page-stream-bytes`、`--max-text-bytes`、`--max-images`、`--max-image-bytes` 可收紧。`--min-page-chars` 调整低文字量提示阈值。超限不发布缓存。
 
@@ -46,7 +48,7 @@
 
 ## PDF 物理页渲染
 
-标准模式按需渲染并核看 2–4 页关键附图。先将同族或分案的说明书与图页核对一致，再只看代表件；不得重复逐页打开相同附图。差异或扫描影响判断时加看对应原页，保留必要图表及实查范围。2–4 页不是严格模式硬上限。
+轻量任务按需核 2–4 页关键图。母子分案或同族的说明书与图页先核对一致，再选代表件，不得重复逐页看相同附图。差异、扫描或必要图表影响判断时加看对应原页；2–4 页不是严格模式硬上限。
 
 `render-pages <PDF> --pages 1,12-16 --cache-dir <目录> [--dpi 150] [--backend auto] [--max-pages 20]`。物理页从 1 起，排序去重；越界、超限、无后端或坏缓存退 2。DPI 1–1200，每边 ≤16384 像素，总计 ≤5000 万像素，PDF ≤128 MiB。auto 依次 `pypdfium2`、同版 `pdftoppm` 与 `pdfinfo`、`pymupdf`。原 PDF 字节、后端和版本、DPI、页码、引擎版本区分缓存。原子发布 PNG 与 `manifest.json`（物理页、相对路径、宽高、SHA-256）；复用核指纹，坏缓存改新目录。`rendered_only: true` 不等于核图。
 
@@ -54,7 +56,27 @@
 
 `dispatch-prompt <manifest.jsonl> <task_id> [--mode initial|resume] [--checkpoint <文件>] [--preflight-dir <目录>] [--task-type general|drafting|design-invalidity]`。只支持纳入的 v2 任务，以 JSONL 顶层 ID 定位，单行 ≤16 MiB。核本篇来源、图件入口和缺口；源变化、缺文件、目标不存在或排除、坏检查点等退 2。共用规范在允许输入内，按类型添专项，未指定取记录 `task_type`，否则 general；外观不套技术六类。由宿主[实际隔离](reading-method.md#专利初读的派发与交回)。
 
-resume 模式必给同篇检查点。只核分析指纹声明，不开旧分析。过期仅列变化并要求回源，不发旧定位。`checkpoint` 和 `resume` 可加一致的 `--task-type`；类型或专项指南指纹改变则待核。只能用 `--preflight-dir` 指向已绑本篇的一份缓存，只准开包内列明文件。
+resume 须给本篇检查点；不读旧分析。过期要求回源。预检须绑定本篇。旧派发拒表格、结构化来源及多个独立正文来源。
+
+## 批量技术阅读
+
+在 Skill 根目录运行。示例使用虚构路径。
+
+```sh
+python3 scripts/reader_tools.py scope-preview patents.xlsx
+python3 scripts/reader_tools.py batch-init patents.xlsx --output run --confirmed --question "比较阀片动作"
+python3 scripts/reader_tools.py batch-review-plan run --require-review CN999999101A "比较核心件"
+python3 scripts/reader_tools.py batch-check run --task TASK_ID
+python3 scripts/reader_tools.py batch-next run --task TASK_ID
+python3 scripts/reader_tools.py batch-packet run --task TASK_ID
+python3 scripts/reader_tools.py batch-export run --output stage.json --stage
+```
+
+`batch-check`、`batch-next` 和 `batch-packet` 可用 `--draft <JSON>` 查草稿，默认读 `run/drafts/<task_id>.json`。包仅供主控检查，真实派单需[宿主对接](workflow-v2.md#批读宿主对接)。公开 CLI 缺宿主凭证时拒发正式版。
+
+初始化用 `--review-mode economy|standard|strict`，默认标准。可重复 `--require-review <任务号或公开号> <理由>`。`batch-review-plan` 的同名参数只预览加审，合并已登记项并拒绝重复登记。无宿主标本地，有凭证或材料缺口时总数待核。检查、续读和导出分别记文字、复核、主控回查和图件。
+
+获批后用 `--previous <旧运行目录> --confirmed` 在旧目录之外新建代次，保留模式与种子，另获准才换模式。新版旧运行用 `--previous-registrations <最新宿主登记链 JSON>` 导入经核对的登记，或用 `--previous-no-additions` 明确确认没有追加。继承范围内登记及有效未变文字，回执按新运行重新取证。
 
 ## 指纹与引文定位
 
@@ -66,6 +88,6 @@ resume 模式必给同篇检查点。只核分析指纹声明，不开旧分析�
 
 ## 记录与验证入口
 
-v1 可检查 `status/sources/analysis/evidence/review`，不等于 v2 迁移。示例：[空气炸锅分析](../examples/air-fryer/analysis.md)、[清单](../examples/air-fryer/manifest.jsonl)、[目录](../examples/air-fryer/catalog.json)（任务 `teaching-air-fryer`，样例目录作原件根）、[续读清单](../examples/session/manifest.jsonl)、[部分核图交接](../examples/eval-cases/README.md#程序回归可验项)。按[构建说明](evidence-handoff.md#发送前根据初读记录构建)写到技能目录外。
+v1 检查不等于迁移。样例：[六列事实](../examples/air-fryer/analysis.md)、[续读](../examples/session/manifest.jsonl)、[部分核图交接](../examples/eval-cases/README.md#程序回归可验项)。
 
 `python -B -X utf8 -m unittest discover -s <skill>/tests -v` 运行程序验收。Markdown 链接回归使用已装 Node.js 和 Marked GFM 解析器，见[维护记录](../MAINTENANCE.md)；[行为题](behavior-cases.md)另验模型和耗时。

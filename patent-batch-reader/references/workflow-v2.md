@@ -44,4 +44,18 @@ v1 迁移保留 `legacy_status`、`legacy_review`、`migration.original_record`�
 
 工作态必需 `position/next_entry` 两对象（各有已登记 `source_id` 和真实 `locator`），及 `read_ranges/terms/claim_example_links/conditions/conflicts/open_questions` 数组（可空）。`checkpoint` 检查任务后保存任务 ID、时间、当前上下文/来源/分析指纹及工作态，不可覆盖；`provisional: true` 为暂存理解。`task_type` 取清单或由 `--task-type` 覆盖，专项绑定类型和指南文件指纹，旧普通检查点不加专项。`resume` 比对绑定，变动报 `stale`，先回查而非沿用旧定位或载入他篇全文；同一篇连续读，重要冲突回原件后形成连贯分析，不把检查点当完成。
 
-教学：[清单](../examples/session/manifest.jsonl)、[原文](../examples/session/source.txt)、[部分解释](../examples/session/analysis.md)、[工作态](../examples/session/checkpoint-state.json)。文字 partial、复核 pending；输出放任务目录。
+教学：[清单](../examples/session/manifest.jsonl)、[工作态](../examples/session/checkpoint-state.json)。文字 partial、复核 pending。
+
+## 批读宿主对接
+
+用虚构邻篇和历史标记实测禁读，核目录、工具、无历史及 `worker-show --dispatch ID --json` 的 `.result.settings.runtime`。单篇包只含本件和续读位置，子会话仅交本篇草稿。从属项起句填 `parents`，其他明示跨项引用填 `references`，均列完整整数编号。
+
+经济复核有原件警示、计划实质问题或无法还原引用的技术件。标准另从正常件按 `(fingerprint([seed, task_id]), task_id)` 升序抽前 `(n+9)//10` 件。严格覆盖全部技术件。预登记与追加在抽后并入；可还原引用和普遍缺稿不触发加审。新版 `batch.json` 和 `complete.json` 锁定版本、模式、种子及预登记。
+
+[宿主接口](../scripts/dispatch_prompt.py) · [虚构正例](../tests/test_dispatch_prompt.py)。`verified_batch(run_id)` 从目录外批准记录与宿主事件重建 `protocol_version, published: false, scope, readers, reviews, controller`。JSON 指纹用 `fingerprint`，序点为同一事件序列正整数。范围锁定问题、纳入件、外观排除件及理由、角色档位与比较对。子回执绑定任务/运行/代次、源/篇/稿、主控、会话、运行、派单及 admitted runtime；隔离留探针指纹，初读绑本件包，复核绑盲读包、盲读及通过结果。主控绑范围、逐件回查及比较两侧有内容的原文码点引文。
+
+新版仅用协议 2 和原件目录。`scope.tasks` 另绑 `draft_sha256`（无稿用 `fingerprint(None)`）；`scope.review` 锁定 `policy, registrations, selected_task_ids`（排序）。登记链含 `run_id, manifest_sha256, revision, additions`；追加行含任务、理由、连续修订、`ordered_at` 及 `previous_sha256`（首项为清单指纹）。`propose_review_registration` 返回建议、旧修订及影响；宿主在旧修订仍最新时原子追加并保留全链。
+
+协议 2 初读按清单串行，初读与复核给 `started`，隔离给 `no_tools: true`。各事件序点唯一。追加晚于本件初读完成，复核晚于登记并绑定 `registration_sha256`；盲读先于打开稿件。每件主控回查绑定初读和稿，入选件另绑通过的复核。未选件仅含任务号、初读与稿指纹、检查序点、结论和原文引文。比较绑定两侧最新回查指纹且在其后。部分回执可显示进度，正式验收覆盖全部应核件。
+
+协议 1 仅历史无策略全审，使用 `publish_once(..., write)`。协议 2 用 `publish_review_once(..., write)`，锁内把最新快照传给 `write(snapshot)`。`export_batch(运行目录, 输出路径, host=宿主)` 写前重建并比对清单、原件、登记、主控和目标路径。宿主持久记录发布意图与结果；重启核报告字节指纹，已写成不得重放。公开 CLI 只输出计划与阶段成果。
