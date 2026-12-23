@@ -32,13 +32,13 @@ Python 3.10+ 标准库；预检和渲染只探已装后端。
 
 批读直接识别 XLSX、CSV、TSV。普通 BIFF8 XLS 需可选的只读 `xlrd`，也可另存为 XLSX。JSON、XML、HTML 只识别明确的专利记录或表格结构。结构、表头或文献身份识别不清时须列缺口，不能当作零篇。
 
-`init-manifest` 可填 `--question`、`--scope`、`--instructions-version`。拒绝链接、重复、无件、读错或 Windows 跨盘相对路径；失败不写清单。旧上下文未知为 `null`。
+`init-manifest` 可填 `--question`、`--scope`、`--instructions-version`。链接、重复、无件、读错及跨盘相对路径退 2。旧上下文未知为 `null`。
 
 ## 材料预检与缓存
 
 `--backend auto|pypdf|pymupdf|pypdfium2`：auto 依序试，仅模块未装才回退。TXT/MD 去 BOM 保留换行。外转 DOC 保持源目录只读，转换到独立目录，逐件登记源/产物 SHA-256 与转换器版本。Office COM 保留受保护视图、禁宏与外链防护；遇阻记缺口，逐件独立实例，仅清理本次进程。
 
-缓存核文字、定位、图片、清单和原件指纹。转换或 OCR 结果须另核来源和对应原文位置。页眉页脚进 `notices`；实质遗漏进 `warnings` 退 1。物理页非印刷页，XML 段非官方段；图片锚点仅供回查。旧缓存可校验，坏缓存不覆盖。
+缓存核文字、定位、图片、清单及源指纹。转换或 OCR 须回原文。页眉页脚进 `notices`，实质遗漏进 `warnings` 并退 1。区分物理页和印刷页、XML 段和官方段；图片锚点供回查。坏缓存不覆盖。
 
 硬上限：原件或展开 DOCX 128 MiB、PDF 1000 页、可检查单页流 16 MiB、文本 16 MiB、图片 512 张及 64 MiB，PDF 图像 1600 万像素且每边 ≤16384。DOCX 限成员、节点、深度、段落和引用，拒绝 DTD/实体。`--max-pages`、`--max-page-stream-bytes`、`--max-text-bytes`、`--max-images`、`--max-image-bytes` 可收紧。`--min-page-chars` 调整低文字量提示阈值。超限不发布缓存。
 
@@ -54,29 +54,25 @@ Python 3.10+ 标准库；预检和渲染只探已装后端。
 
 ## 单件派发包
 
-`dispatch-prompt <manifest.jsonl> <task_id> [--mode initial|resume] [--checkpoint <文件>] [--preflight-dir <目录>] [--task-type general|drafting|design-invalidity]`。只支持纳入的 v2 任务，以 JSONL 顶层 ID 定位，单行 ≤16 MiB。核本篇来源、图件入口和缺口；源变化、缺文件、目标不存在或排除、坏检查点等退 2。共用规范在允许输入内，按类型添专项，未指定取记录 `task_type`，否则 general；外观不套技术六类。由宿主[实际隔离](reading-method.md#专利初读的派发与交回)。
+`dispatch-prompt <manifest.jsonl> <task_id> [--mode initial|resume] [--checkpoint 文件] [--preflight-dir 目录] [--task-type general|drafting|design-invalidity]`。纳入的 v2 任务单行 ≤16 MiB。核来源、图件、缺口；变化、缺件、错任务或坏检查点退 2。类型取参数、记录或 general；外观走专项。由宿主[实际隔离](reading-method.md#专利初读的派发与交回)。
 
 resume 须给本篇检查点；不读旧分析。过期要求回源。预检须绑定本篇。旧派发拒表格、结构化来源及多个独立正文来源。
 
 ## 批量技术阅读
 
-在 Skill 根目录运行。示例使用虚构路径。
+在 Skill 根目录用 `python3 scripts/reader_tools.py`。先 `scope-preview patents.xlsx`，获批后 `batch-init patents.xlsx --output run --confirmed --question "比较阀片动作"`。默认 `slice`。未完成且清单仍可复核时以原参数加 `--resume-init`。
 
-```sh
-python3 scripts/reader_tools.py scope-preview patents.xlsx
-python3 scripts/reader_tools.py batch-init patents.xlsx --output run --confirmed --question "比较阀片动作"
-python3 scripts/reader_tools.py batch-review-plan run --require-review CN999999101A "比较核心件"
-python3 scripts/reader_tools.py batch-check run --task TASK_ID
-python3 scripts/reader_tools.py batch-next run --task TASK_ID
-python3 scripts/reader_tools.py batch-packet run --task TASK_ID
-python3 scripts/reader_tools.py batch-export run --output stage.json --stage
-```
+`slice` 支持 `batch-check|batch-next|batch-packet run --task ID [--draft JSON]`。复核选 `--review-mode economy|standard|strict`，默认标准，`--require-review ID 理由` 可重复。用 `batch-review-plan run` 预览加审，`batch-export run --output stage.json --stage` 导阶段稿。[宿主隔离与盲核](workflow-v2.md#批读宿主对接)是正式验收标准。
 
-`batch-check`、`batch-next` 和 `batch-packet` 可用 `--draft <JSON>` 查草稿，默认读 `run/drafts/<task_id>.json`。包仅供主控检查，真实派单需[宿主对接](workflow-v2.md#批读宿主对接)。公开 CLI 缺宿主凭证时拒发正式版。
+用户明示授权本机逐件精读且未要求隔离或盲核，才可在初始化加 `--draft-mode card`。仅收结构化批表，拒 `strict`。后续命令一律传 `--anchor-sha256`（运行外保存的 `init_anchor_sha256`）或按批准次序重复 `--source 路径`，并传须一致。无锚仅核当前来源；缺两者退 2。旧卡续批用 `--previous-source` 或 `--previous-anchor-sha256`。
 
-初始化用 `--review-mode economy|standard|strict`，默认标准。可重复 `--require-review <任务号或公开号> <理由>`。`batch-review-plan` 的同名参数只预览加审，合并已登记项并拒绝重复登记。无宿主标本地，有凭证或材料缺口时总数待核。检查、续读和导出分别记文字、复核、主控回查和图件。
+- `batch-packet run --task ID` 或 `--tasks ID1,ID2` 取单件包；`batch-save run --task ID --input 卡片.json`（`-` 读标准输入），改稿加 `--expected-draft-sha256`。
+- `batch-overview run` 可选 `--offset`、`--limit`、`--max-bytes`、`--format json|md`。`batch-pack run` 用 `--tasks`、`--tasks-file` 或 `--offset N --limit M` 分块，`--emit-appendix` 独立生成全批附录。
+- `batch-verify-report run --report report.md` 可带 `--dispositions`、`--require-body-all-tech`、`--write-receipt`；`batch-verify-receipt run --receipt 回执.json --report report.md` 复验。五维通过可签本地回执（`formal_ready: false`），正文附注写实读、隔离和实核计数。要求隔离或盲核时不得降级。
 
-获批后用 `--previous <旧运行目录> --confirmed` 在旧目录之外新建代次，保留模式与种子，另获准才换模式。新版旧运行用 `--previous-registrations <最新宿主登记链 JSON>` 导入经核对的登记，或用 `--previous-no-additions` 明确确认没有追加。继承范围内登记及有效未变文字，回执按新运行重新取证。
+除附录边界外，报告正文和附注禁 HTML 注释、标签、缩进代码块及下划线标题。
+
+获批后用 `--previous <旧运行目录> --confirmed` 另建运行。同模式可结转有效未变稿，重新核验。旧 v2 `slice` 同模式用 `--previous-registrations <JSON>` 导入核对后的宿主登记链，或用 `--previous-no-additions` 确认无追加。旧 `card` 核来源和卡片，重算风险，回执重签。换模式须获准，草稿和宿主回执不结转。
 
 ## 指纹与引文定位
 

@@ -841,3 +841,365 @@ class BatchRecordsTests(unittest.TestCase):
         self.assertEqual(materials.batch_records(self.source(".xml", matching))[0]["publication"], "CN987654321A")
         path = self.source(".xml", "<patents>" + entry.format(kind="B") + matching + "</patents>")
         self.assert_batch_row_issues(path, [("XML", 2, "CN987654321A")], [("XML", 1)])
+
+    def card_xlsx(self, sheets, *, date1904=None, shared=(), extra=None):
+        from xml.sax.saxutils import escape
+        from zipfile import ZIP_DEFLATED, ZipFile
+
+        main = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        owner = materials.XLSX_REL
+        pkg = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+        sheet_tags, relationships = [], []
+        parts = {
+            "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+            "_rels/.rels": f'<Relationships {pkg}><Relationship Id="root" Target="xl/workbook.xml" '
+                           f'Type="{owner}/officeDocument"/></Relationships>',
+        }
+        for number, (name, rows) in enumerate(sheets, 1):
+            target = f"worksheets/sheet{number}.xml"
+            sheet_tags.append(f'<sheet name="{name}" sheetId="{number}" r:id="r{number}"/>')
+            relationships.append(f'<Relationship Id="r{number}" Target="{target}" Type="{owner}/worksheet"/>')
+            xml_rows = []
+            for row, values in enumerate(rows, 1):
+                xml_cells = []
+                for column, value in enumerate(values, 1):
+                    address = f"{materials.batch_column(column)}{row}"
+                    kind, text = value if isinstance(value, tuple) else ("inlineStr", value)
+                    if kind == "inlineStr":
+                        body = f"<is><t>{escape(text)}</t></is>"
+                    elif kind == "formula":
+                        kind, body = "str", f"<f>{escape(text)}</f><v>缓存值</v>"
+                    else:
+                        body = f"<v>{escape(text)}</v>"
+                    xml_cells.append(f'<c r="{address}" t="{kind}">{body}</c>')
+                xml_rows.append(f'<row r="{row}">{"".join(xml_cells)}</row>')
+            parts[f"xl/{target}"] = f'<worksheet {main}><sheetData>{"".join(xml_rows)}</sheetData></worksheet>'
+        if shared:
+            relationships.append(f'<Relationship Id="shared" Target="sharedStrings.xml" Type="{owner}/sharedStrings"/>')
+            strings = "".join(f"<si><t>{escape(value)}</t></si>" for value in shared)
+            parts["xl/sharedStrings.xml"] = f"<sst {main}>{strings}</sst>"
+        props = "" if date1904 is None else f'<workbookPr date1904="{date1904}"/>'
+        parts["xl/workbook.xml"] = (f'<workbook {main} xmlns:r="{owner}">{props}'
+                                    f'<sheets>{"".join(sheet_tags)}</sheets></workbook>')
+        parts["xl/_rels/workbook.xml.rels"] = f'<Relationships {pkg}>{"".join(relationships)}</Relationships>'
+        parts.update(extra or {})
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as workbook:
+            for name, content in parts.items():
+                workbook.writestr(name, content)
+        return self.source(".xlsx", buffer.getvalue())
+
+    def test_card_opt_in_legacy_preview_and_pre_read_bytes(self):
+        raw = ("publication,title,claims,description,申请日\n"
+               "CN99000101A,折叠机构,1. 一种机构,机构包含支架。,2026-04-28\n").encode()
+        path = self.source(".csv", raw)
+        full = materials.batch_records(path)
+        preview = materials.batch_records(path, preview=True)
+        self.assertEqual(full, [{"publication": "CN99000101A", "title": "折叠机构", "sheet": "CSV", "row": 2,
+                                 "kind": "technical", "version": "A", "warnings": [],
+                                 "columns": {"publication": "A", "title": "B", "claims": "C", "description": "D"},
+                                 "claims": "1. 一种机构", "description": "机构包含支架。"}])
+        self.assertEqual(preview, [{key: value for key, value in full[0].items() if key not in {"description", "claims"}}])
+        with patch.object(materials, "bounded_bytes", side_effect=AssertionError("source read again")):
+            self.assertEqual(materials.batch_records_extended(path, raw_bytes=raw), full)
+            self.assertEqual(materials.batch_records_extended(path, preview=True, card_mode=True, raw_bytes=raw), preview)
+            card, = materials.batch_records_extended(path, card_mode=True, raw_bytes=raw)
+        self.assertEqual(card["biblio"], {"filing_date": "2026-04-28"})
+        self.assertEqual(card["biblio_meta"], {"filing_date": {"column": "E", "header": "申请日",
+                         "raw_value": "2026-04-28", "conversion": "text", "suspect_reason": None}})
+        self.assertEqual({key: value for key, value in card.items() if not key.startswith("biblio")}, full[0])
+        with (patch.object(materials, "MAX_BATCH_BYTES", len(raw) - 1),
+              self.assertRaisesRegex(ValueError, "exceeds limit")):
+            materials.batch_records_extended(path, raw_bytes=raw)
+        link = self.root / "link.csv"
+        link.symlink_to(path)
+        with self.assertRaisesRegex(ValueError, "reparse point"):
+            materials.batch_records_extended(link, card_mode=True, raw_bytes=raw)
+
+    def test_card_alias_priority_empty_fallback_and_conflict(self):
+        raw = ("publication\ttitle\t申请人\t当前申请（专利权）人\t当前申请专利权人\t申请人\t申请号\t申请日\t"
+               "公开公告日\tIPC分类号\t简单同族\t当前法律状态\n"
+               "CN99000101A\t折叠机构\t甲测试有限公司\t\t\t乙测试有限公司\t202519990101.1\t2026-04-28\t"
+               "2026-08-11\tB25B 1/00\tWO2099000101A1\t公开\n"
+               "CN99000102A\t折叠机构\t甲测试有限公司\t星河精工测试有限公司\t第三测试有限公司\t乙测试有限公司\n"
+               "CN99000103A\t折叠机构\t甲测试有限公司\t\t\t甲测试有限公司\n"
+               "CN99000104A\t折叠机构\n")
+        first, preferred, identical, blank = materials.batch_records_extended(self.source(".tsv", raw), card_mode=True)
+        self.assertEqual(first["biblio"], {"applicant": "甲测试有限公司", "application_number": "202519990101.1",
+                         "filing_date": "2026-04-28", "publication_date": "2026-08-11", "ipc": "B25B 1/00",
+                         "family": "WO2099000101A1", "legal_status": "公开"})
+        self.assertEqual(first["biblio_meta"]["applicant"]["column"], "C")
+        self.assertEqual(first["biblio_meta"]["applicant"]["conversion"], "suspect_kept")
+        self.assertIsNotNone(first["biblio_meta"]["applicant"]["suspect_reason"])
+        self.assertEqual(preferred["biblio"]["applicant"], "星河精工测试有限公司")
+        self.assertIsNone(preferred["biblio_meta"]["applicant"]["suspect_reason"])
+        self.assertIsNone(identical["biblio_meta"]["applicant"]["suspect_reason"])
+        self.assertTrue({"biblio", "biblio_meta", "source_defects", "identity_facts"}.isdisjoint(blank))
+
+    def test_card_xlsx_1900_serial_dates_and_precision(self):
+        values = [(("n", "59"), "1900-02-28", "excel_serial_1900"),
+                  (("n", "60"), "60", "suspect_kept"), (("n", "61"), "1900-03-01", "excel_serial_1900"),
+                  (("n", "-1"), "-1", "suspect_kept"), (("n", "2958466"), "2958466", "suspect_kept"),
+                  (("n", "20260428"), "20260428", "suspect_kept"), ("20260428", "20260428", "suspect_kept"),
+                  (("n", "61.25"), "61.25", "suspect_kept"), (("d", "2026-04-28"), "2026-04-28", "iso_date"),
+                  (("d", "2026-02-30"), "2026-02-30", "suspect_kept"),
+                  (("d", "2026-04-28T12:01:00Z"), "2026-04-28T12:01:00Z", "suspect_kept")]
+        identifiers = [("n", "9.900000000000000E+17"), ("n", "990000000000000001"), "009900000000000001"]
+        rows = [["publication", "title", "申请日", "申请号"]]
+        rows.extend([f"CN99000{index:03d}A", "折叠机构", source, identifiers[index % len(identifiers)]]
+                    for index, (source, _, _) in enumerate(values))
+        path = self.card_xlsx([("发明", rows)])
+        records = materials.batch_records_extended(path, card_mode=True)
+        for row, (source, expected, conversion) in zip(records, values, strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(row["biblio"]["filing_date"], expected)
+                meta = row["biblio_meta"]["filing_date"]
+                self.assertEqual(meta["conversion"], conversion)
+                self.assertEqual(meta["raw_value"], source[1] if isinstance(source, tuple) else source)
+                self.assertEqual(bool(meta["suspect_reason"]), conversion == "suspect_kept")
+                self.assertEqual(row["biblio_meta"]["application_number"]["conversion"], "suspect_kept")
+        self.assertEqual([row["biblio"]["application_number"] for row in records[:3]],
+                         [identifiers[0][1], identifiers[1][1], identifiers[2]])
+        self.assertTrue(all("biblio" not in row for row in materials.batch_records(path)))
+
+    def test_card_xlsx_1904_design_and_partial_sheet_order(self):
+        tech = [["publication", "title", "申请日", "公开日", "claims", "description"],
+                ["CN99000101A", "折叠机构", ("n", "0"), ("n", "60"), "1. 支架包括：", "机构包含支架。"],
+                ["CN99000102A", "折叠机构", ("n", "2"), "", ("n", "3"), "机构包含支架。"]]
+        design = [["publication", "title", "当前法律状态", "申请日"],
+                  ["CN99000201S", "折叠器外壳", "公开", ("n", "1")]]
+        path = self.card_xlsx([("发明", tech), ("待核", [["记录"]]), ("外观", design)], date1904="true")
+        with self.assertRaises(materials.BatchRowsError) as caught:
+            materials.batch_records_extended(path, card_mode=True)
+        result = caught.exception
+        self.assertFalse(result.count_known)
+        self.assertEqual(result.sheet_order, ["发明", "待核", "外观"])
+        self.assertEqual([(issue["sheet"], issue["row"]) for issue in result.row_issues], [("发明", 3), ("待核", 0)])
+        first, second = result.partial_rows
+        self.assertEqual(first["biblio"], {"filing_date": "1904-01-01", "publication_date": "1904-03-01"})
+        self.assertEqual(first["biblio_meta"]["filing_date"]["conversion"], "excel_serial_1904")
+        self.assertEqual(first["source_defects"][0]["code"], "claims_truncated")
+        self.assertEqual(second["biblio"], {"legal_status": "公开", "filing_date": "1904-01-02"})
+        self.assertEqual(second["kind"], "design")
+        self.assertTrue({"source_defects", "identity_facts"}.isdisjoint(second))
+        for extra in ("xl/vbaProject.bin", "xl/externalLinks/externalLink1.xml"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "宏、外部链接"):
+                materials.batch_records_extended(self.card_xlsx([("外观", design)], extra={extra: b"fixture"}),
+                                                 card_mode=True)
+
+    def test_card_xlsx_formula_errors_and_typed_core_cells_still_rejected(self):
+        for cell, message in (("formula", "公式"), ("e", "错误值"), ("d", "必须为文字"), ("b", "必须为文字")):
+            with self.subTest(cell=cell), self.assertRaisesRegex(materials.BatchRowsError, message):
+                path = self.card_xlsx([("发明", [["publication", "title", "description", "filing date"],
+                                                 ["CN99000101A", "折叠机构", (cell, "1"), ("n", "61")]])])
+                materials.batch_records_extended(path, card_mode=True, raw_bytes=path.read_bytes())
+        with self.assertRaisesRegex(materials.BatchRowsError, "公式"):
+            path = self.card_xlsx([("发明", [["publication", "title", "filing date"],
+                                             ["CN99000101A", "折叠机构", ("formula", "1+1")]])])
+            materials.batch_records_extended(path, card_mode=True)
+
+    def test_card_xlsx_losing_aliases_count_against_shared_string_expansion(self):
+        rows = [["publication", "title", "当前申请(专利权)人", "申请人", "assignee", "applicant"],
+                ["CN99000101A", "折叠机构", "测试有限公司", ("s", "0"), ("s", "0"), ("s", "0")]]
+        path = self.card_xlsx([("发明", rows)], shared=("字" * 1000,))
+        raw = path.read_bytes()
+        self.assertLess(len(raw), 8192)
+        with patch.object(materials, "MAX_BATCH_BYTES", 8192):
+            self.assertEqual(len(materials.batch_records_extended(path, raw_bytes=raw)), 1)
+            with self.assertRaisesRegex(ValueError, "cumulative text byte limit"):
+                materials.batch_records_extended(path, card_mode=True, raw_bytes=raw)
+
+    def test_xlsx_card_date_preserves_a_leading_zero_lexeme(self):
+        path = self.card_xlsx([("虚构清单", [
+            ["publication", "title", "申请日"],
+            ["CN99000101A", "精读用阀部件", ("n", "00061")],
+        ])])
+        card, = materials.batch_records_extended(path, card_mode=True)
+        self.assertEqual(card["biblio"]["filing_date"], "00061")
+        meta = card["biblio_meta"]["filing_date"]
+        self.assertEqual(meta["raw_value"], "00061")
+        self.assertEqual(meta["conversion"], "suspect_kept")
+        self.assertIn("前导零", meta["suspect_reason"])
+        legacy, = materials.batch_records(path)
+        self.assertNotIn("biblio", legacy)
+
+    def test_card_bibliography_payload_uses_the_combined_size_limit(self):
+        raw = "publication,title,申请日\nCN99000101A,折叠机构,2026-04-28\n".encode()
+        path = self.source(".csv", raw)
+        with patch.object(materials, "MAX_BATCH_BYTES", len(raw) + 10):
+            self.assertEqual(len(materials.batch_records(path)), 1)
+            with self.assertRaisesRegex(ValueError, "扩展数据容量"):
+                materials.batch_records_extended(path, card_mode=True, raw_bytes=raw)
+
+    def test_card_xls_datemode_and_cell_types_with_legacy_adapter_fallback(self):
+        def item(code, data=b""):
+            return struct.pack("<HH", code, len(data)) + data
+
+        workbook_bof = item(0x0809, struct.pack("<HH", 0x600, 0x0005))
+        sheet_bof = item(0x0809, struct.pack("<HH", 0x600, 0x0010))
+        stream = workbook_bof + item(0x000A) + sheet_bof + item(0x000A)
+        path = self.source(".xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        rows = [["publication", "title", "申请日", "公开日", "申请号"],
+                ["CN99000101A", "折叠机构", 60.0, 61.0, "202519990101.1"]]
+        sheet = SimpleNamespace(name="发明", nrows=2, ncols=5, row_values=rows.__getitem__,
+                                cell_type=lambda _row, col: [1, 1, 3, 2, 1][col])
+        book = SimpleNamespace(nsheets=1, datemode=0, sheet_by_index=lambda _: sheet, release_resources=lambda: None)
+        pkg = SimpleNamespace(dirlist=[SimpleNamespace(etype=2, name="Workbook")],
+                              get_named_stream=lambda _: stream)
+        xlrd = SimpleNamespace(XLRDError=RuntimeError, open_workbook=lambda **_: book)
+        compdoc = SimpleNamespace(CompDoc=lambda *_args, **_kwargs: pkg, CompDocError=RuntimeError)
+        with patch.object(materials.importlib, "import_module", side_effect=[xlrd, compdoc] * 3):
+            dated_1900, = materials.batch_records_extended(path, card_mode=True)
+            book.datemode = 1
+            dated_1904, = materials.batch_records_extended(path, card_mode=True)
+            del book.datemode
+            del sheet.cell_type
+            legacy, = materials.batch_records_extended(path, card_mode=True)
+        self.assertEqual(dated_1900["biblio"]["filing_date"], "60.0")
+        self.assertEqual(dated_1900["biblio_meta"]["filing_date"]["conversion"], "suspect_kept")
+        self.assertEqual(dated_1904["biblio"]["filing_date"], "1904-03-01")
+        self.assertEqual(dated_1904["biblio_meta"]["filing_date"]["conversion"], "xls_date")
+        self.assertEqual(dated_1904["biblio_meta"]["filing_date"]["raw_value"], "60.0")
+        self.assertEqual(dated_1904["biblio"]["publication_date"], "61.0")
+        self.assertEqual(legacy["biblio"]["filing_date"], "60.0")
+        self.assertEqual(legacy["biblio_meta"]["filing_date"]["conversion"], "suspect_kept")
+
+    def test_card_non_spreadsheets_keep_structured_guards(self):
+        item = {"publication": "CN99000101A", "title": "折叠机构", "description": "机构包含支架。"}
+        xml = ("<patent><publication>CN99000101A</publication><title>折叠机构</title>"
+               "<description>机构包含支架。</description></patent>")
+        html = ("<table><tr><th>publication</th><th>title</th><th>description</th><th>filing date</th></tr>"
+                "<tr><td>CN99000101A</td><td>折叠机构</td><td>机构包含支架。</td><td>2026-04-28</td></tr></table>")
+        safe = {".json": json.dumps(item | {"filing date": "2026-04-28"}), ".xml": xml, ".html": html}
+        unsafe = {".json": json.dumps([item | {"filing date": [{"publication": "CN99000102A"}]}, item]),
+                  ".xml": "<records>" + xml.replace("机构包含支架。", '<span class="schema:patent">异文</span>') + xml + "</records>",
+                  ".html": html + '<span class="schema:patent">CN99000102A</span>'}
+        for suffix, raw in safe.items():
+            with self.subTest(suffix=suffix):
+                path = self.source(suffix, raw)
+                self.assertEqual(materials.batch_records_extended(path, card_mode=True), materials.batch_records(path))
+                path = self.source(suffix, unsafe[suffix])
+                with self.assertRaises(materials.BatchRowsError) as old:
+                    materials.batch_records(path)
+                with self.assertRaises(materials.BatchRowsError) as new:
+                    materials.batch_records_extended(path, card_mode=True, raw_bytes=path.read_bytes())
+                for attr in ("partial_rows", "row_issues", "count_known", "sheet_order"):
+                    self.assertEqual(getattr(new.exception, attr), getattr(old.exception, attr))
+        record = item | {"description": "机构包含支架[截断]", "filing date": "2026-04-28"}
+        card, = materials.batch_records_extended(self.source(".json", json.dumps(record)), card_mode=True)
+        self.assertEqual(card["source_defects"][0]["code"], "description_truncated")
+        self.assertEqual(card["warnings"], ["权利要求缺失或只有占位符", "说明书末尾不是中英文句号，疑似截断，需回查原件"])
+        self.assertTrue({"biblio", "biblio_meta"}.isdisjoint(card))
+
+    def test_card_defects_leave_benign_text_intact(self):
+        descriptions = (("折叠器说明书\n摘要\n本申请的清洁滚筒由底座、铰链、弹性组件以及可逆接头组成。\n"
+                         "Abstract\nA reversible folding roller includes a base, a hinge and an elastic member."),
+                        "This invention provides a folding roller.\nAbstract\nA roller assembly includes an elastic member.",
+                        "具体实施方式\n序列可取 a₁, a₂, …, aₙ。末端系列另写作 x, y, ...",
+                        "发明内容\n参数如表1所示。\n表 1 所示结果适用。\n表2 试验数据\n\n项目\t测值\n甲\t3",
+                        "背景技术\n公开号：CN99000102A\n该对比文件披露一种滚筒。")
+        for description in descriptions:
+            with self.subTest(description=description):
+                record = {"publication": "HK99000101A", "description": description,
+                          "claims": "1. 一种折叠机构，包括铰链（1）与支架（2）"}
+                before = record.copy()
+                self.assertEqual(materials.detect_card_record_defects(record), ([], []))
+                self.assertEqual(record, before)
+
+    def test_card_defects_tail_recheck_and_unicode_offsets(self):
+        body = "具体实施方式\r\n实施例的滚筒设置在底座上，清洁组件与支架的连接包括："
+        english = "Abstract: A folding roller assembly has a hinge and a drive member."
+        description = f"\ufeff{body}\r\n\r\n{english}\r\n"
+        record = {"publication": "CN99000101A", "description": description, "claims": "1. 包括支架（1\n2."}
+        defects, facts = materials.detect_card_record_defects(record)
+        self.assertEqual([row["code"] for row in defects],
+                         ["foreign_english_tail", "description_truncated", "claims_truncated"])
+        self.assertEqual([row["id"] for row in defects], ["D01", "D02", "D03"])
+        self.assertTrue(all(row["rules_version"] == 1 for row in defects))
+        self.assertEqual(facts, [])
+        for defect in defects:
+            self.assertEqual(set(defect), {"id", "rules_version", "code", "kind", "severity", "field", "start", "end", "detail"})
+        clean = description.removeprefix("\ufeff")
+        self.assertEqual(clean[defects[0]["start"]:defects[0]["end"]], english)
+        self.assertEqual(clean[defects[1]["start"]:defects[1]["end"]], "：")
+        self.assertEqual(record["description"], description)
+
+    def test_card_defects_explicit_length_sentence_and_empty_table_cases(self):
+        cases = (("description", "清洁组件[内容已截断]", "description_truncated", "confirmed_missing"),
+                 ("description", "描述。" * 10900, "description_truncated", "suspect"),
+                 ("description", "其上设置铰接连接。" * 160 + "清洁组件和滚筒通过底座上的多组连接件", "description_truncated", "suspect"),
+                 ("description", "表1 试验参数\n\n具体实施方式\n组件通过铰链连接。", "empty_table_placeholder", "confirmed_missing"),
+                 ("claims", "1. 所述支架[truncated]", "claims_truncated", "confirmed_missing"),
+                 ("claims", "支架。" * 10900, "claims_truncated", "suspect"),
+                 ("claims", "1. 一种支架，包括底座和", "claims_truncated", "suspect"),
+                 ("claims", "1. 一种支架（参见图1", "claims_truncated", "suspect"),
+                 ("claims", "1. 一种支架。\n2", "claims_truncated", "suspect"))
+        for field, value, code, kind in cases:
+            with self.subTest(code=code, kind=kind, length=len(value)):
+                (defect,), facts = materials.detect_card_record_defects({field: value})
+                self.assertEqual((defect["code"], defect["kind"], defect["field"]), (code, kind, field))
+                self.assertTrue(0 <= defect["start"] < defect["end"] <= len(value))
+                self.assertEqual(facts, [])
+
+    def test_card_directed_identity_fields_and_date_only_conflict(self):
+        record = {"publication": "HK99000101A", "biblio": {"filing_date": "2026-04-28"},
+                  "description": "\ufeff(10)申请公布号 CN99000101A\r\n(21)申请号 202519990101.1\r\n"
+                                 "(22)申请日 2025.12.30\r\n背景技术\r\n对比文件 CN99000102A。"}
+        defects, facts = materials.detect_card_record_defects(record)
+        self.assertEqual([item["code"] for item in defects], ["identity_conflict", "identity_conflict"])
+        self.assertEqual([fact["conflict_type"] for fact in facts], ["embedded_pub_mismatch", "filing_date_mismatch"])
+        for index, fact in enumerate(facts, 1):
+            self.assertEqual(fact, {"fact_id": f"ID{index:02d}", "table_pub": "HK99000101A",
+                             "embedded_publication": "CN99000101A", "application_number": "202519990101.1",
+                             "filing_date_table": "2026-04-28", "filing_date_embedded": "2025-12-30",
+                             "parent_application": None, "parent_filing_date": None,
+                             "conflict_type": fact["conflict_type"], "span": fact["span"], "detail": fact["detail"]})
+            start, end = fact["span"]
+            self.assertEqual(record["description"].removeprefix("\ufeff")[start:end],
+                             "(10)申请公布号 CN99000101A\r\n(21)申请号 202519990101.1\r\n(22)申请日 2025.12.30")
+        date_only = record | {"publication": "WO2099000101A1", "description": "(22)申请日：2025年12月30日\n技术领域\n甲。"}
+        (defect,), (fact,) = materials.detect_card_record_defects(date_only)
+        self.assertEqual((defect["code"], fact["conflict_type"]), ("identity_conflict", "filing_date_mismatch"))
+        self.assertIsNone(fact["embedded_publication"])
+        self.assertIsNone(fact["application_number"])
+        suspect = date_only | {"biblio_meta": {"filing_date": {"suspect_reason": "同优先级列有不同非空值"}}}
+        no_defects, (fact,) = materials.detect_card_record_defects(suspect)
+        self.assertEqual(no_defects, [])
+        self.assertEqual(fact["conflict_type"], "unknown")
+
+    def test_card_distinct_repeat_inid_fields_preserve_each_alternative(self):
+        cases = (
+            ("10", "embedded_publication", ["CN99000101A", "CN99000102A"]),
+            ("21", "application_number", ["202519990101.1", "202519990102.2"]),
+            ("22", "filing_date_embedded", ["2025-12-30", "2026-04-28"]),
+        )
+        for code, field, alternatives in cases:
+            with self.subTest(code=code):
+                header = f"({code}) {alternatives[0]}\r\n({code}) {alternatives[1]}\r\n"
+                source = header + "具体实施方式\r\n膜片推动滑块调整旁通流量。"
+                record = {"publication": "HK99000101A", "description": source}
+                defects, facts = materials.detect_card_record_defects(record)
+                self.assertEqual([fact[field] for fact in facts], alternatives)
+                self.assertEqual([fact["fact_id"] for fact in facts], ["ID01", "ID02"])
+                self.assertEqual([defect["code"] for defect in defects], ["identity_conflict", "identity_conflict"])
+                for fact in facts:
+                    start, end = fact["span"]
+                    self.assertIn(fact[field], source[start:end])
+
+    def test_card_identity_application_only_and_parent_notice(self):
+        record = {"publication": "WO2099000101A1", "description": "（21）申请号：\n202519990101.1\n技术领域\n阀门。"}
+        defects, (fact,) = materials.detect_card_record_defects(record)
+        self.assertEqual(defects, [])
+        self.assertEqual((fact["conflict_type"], fact["application_number"]), ("unknown", "202519990101.1"))
+        self.assertIsNone(fact["embedded_publication"])
+        parent = record | {"description": "(62) 分案原申请数据 202519990102.1 2025.12.30\n发明内容\n阀门。",
+                           "biblio": {"filing_date": "2026-04-28"}}
+        defects, (fact,) = materials.detect_card_record_defects(parent)
+        self.assertEqual(defects, [])
+        self.assertEqual((fact["conflict_type"], fact["parent_application"], fact["parent_filing_date"]),
+                         ("divisional_notice", "202519990102.1", "2025-12-30"))
+        self.assertIsNone(fact["application_number"])
+        self.assertIsNone(fact["filing_date_embedded"])
+        for source in (record | {"publication": "CN99000101A"},
+                       record | {"description": "试" * 1500 + "\n(21)申请号 202519990101.1"}):
+            self.assertEqual(materials.detect_card_record_defects(source), ([], []))

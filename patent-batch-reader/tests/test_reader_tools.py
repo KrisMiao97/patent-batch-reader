@@ -1,4 +1,5 @@
 """Synthetic record regression tests; not a patent comprehension benchmark."""
+import csv
 import hashlib
 import importlib
 import importlib.util
@@ -7,10 +8,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "reader_tools.py"
@@ -962,6 +965,671 @@ class BatchRecoveryTests(unittest.TestCase):
             export.assert_called_once_with(self.run_dir, output, host=host)
             with self.assertRaises(ValueError):
                 reader.batch_export(self.run_dir, self.run_dir / "drafts" / "formal.json", host=host)
+
+
+class CardBatchIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.run_dir = self.root / "run"
+        self.source = self.root / "input.csv"
+        self.workflow = importlib.import_module("workflow_v2")
+        self.materials = importlib.import_module("materials")
+        self.dispatch = importlib.import_module("dispatch_prompt")
+        self.fixture = importlib.import_module("test_workflow_v2").CardWorkflowTests()
+        original = self.fixture.record()
+        self.header = ["publication", "title", "claims", "description", "申请日"]
+        claims = original["claims"].replace("\r\n3. ", "\r\n2. ")
+        self.text = ["CN99000101A", original["title"], claims, original["description"], "2026-04-28"]
+        self.save_csv([self.text])
+
+    def save_csv(self, rows):
+        with self.source.open("w", encoding="utf-8", newline="") as stream:
+            csv.writer(stream).writerows([self.header, *rows])
+
+    def init_card(self, **kwargs):
+        return reader.batch_init([self.source], self.run_dir, question="旁通孔机理", confirmed=True,
+                                 **{"draft_mode": "card", **kwargs})
+
+    def cmd(self, command, *args, source=True, **kwargs):
+        suffix = ["--source", self.source] if source else []
+        return subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPT), command, str(self.run_dir),
+                               *map(str, (*args, *suffix))], capture_output=True, text=True, timeout=30,
+                              check=False, **kwargs)
+
+    def card(self, task_id="p-cn99000101a"):
+        record = self.workflow.read_json(self.run_dir / "records" / (task_id + ".json"))
+        plan = self.workflow.card_reading_plan(record)
+        draft = self.fixture.card(record, plan)
+        for section in draft["section_notes"]:
+            if section["section_id"] == "S_IMPL#1":
+                section["summary"] = "导流槽由涡旋座约束"
+            elif section["section_id"] == "S_IMPL#2":
+                section["summary"] = "入口压力保持时出口压降随阀体状态改变"
+        draft["embodiments_and_tail"]["summary"] = "末段记录入口压力和出口压降的测量条件"
+        return draft
+
+    def competing_commands(self, left, right):
+        barrier = self.root / "process-barrier"
+        barrier.mkdir()
+        worker = dedent("""
+            import sys
+            import time
+            from contextlib import contextmanager
+            from pathlib import Path
+
+            scripts, root, slot, *arguments = sys.argv[1:]
+            sys.path.insert(0, scripts)
+            import reader_tools
+
+            barrier = Path(root)
+            lock = reader_tools._batch_lock
+
+            @contextmanager
+            def synchronized(directory):
+                (barrier / ("ready-" + slot)).touch(exist_ok=False)
+                deadline = time.monotonic() + 10
+                while not (barrier / "go").exists():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("timed out at the process barrier")
+                    time.sleep(0.005)
+                (barrier / ("attempt-" + slot)).touch(exist_ok=False)
+                with lock(directory):
+                    yield
+
+            reader_tools._batch_lock = synchronized
+            sys.exit(reader_tools.main(arguments))
+        """)
+        base = [sys.executable, "-B", "-X", "utf8", "-c", worker, str(SCRIPT.parent), str(barrier)]
+
+        def wait_for_pair(prefix):
+            deadline = time.monotonic() + 10
+            while not all((barrier / (prefix + slot)).exists() for slot in ("0", "1")):
+                self.assertLess(time.monotonic(), deadline, f"both children must reach the {prefix} barrier")
+                time.sleep(0.005)
+
+        with ExitStack() as children:
+            with reader._batch_lock(self.run_dir):
+                processes = [
+                    children.enter_context(subprocess.Popen([*base, str(slot), *map(str, args)],
+                                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                    for slot, args in enumerate((left, right))
+                ]
+                wait_for_pair("ready-")
+                (barrier / "go").touch(exist_ok=False)
+                wait_for_pair("attempt-")
+                self.assertTrue(all(process.poll() is None for process in processes))
+            outputs = [process.communicate(timeout=15) for process in processes]
+            results = [process.returncode for process in processes]
+            self.assertEqual(sorted(results), [0, 2], outputs)
+            return results.index(0)
+
+    def report_files(self, item, saved, appendix):
+        external_codes = {"verify_evidence_claim", "verify_empty_claim_stub", "selected_review_item"}
+        roles = {
+            risk["risk_id"]: "coordinator_backcheck" if risk["code"] in external_codes else "self_check"
+            for risk in saved["risk_signals"]
+        }
+        roles.update({row["id"]: "self_check" for row in item["source_defects"]})
+        status, _, _, _ = reader.batch_state(self.run_dir, sources=[self.source])
+        task_id = item["task_id"]
+        if status["review_plan"]["tasks"][task_id]["selected"] is True:
+            roles[f"RS-{task_id}-selected_review_item"] = "coordinator_backcheck"
+        dispositions = self.root / "dispositions.json"
+        dispositions.write_bytes(self.workflow.canonical([
+            {"task_id": task_id, "risk_id": risk, "record_sha256": item["draft"]["record_sha256"],
+             "draft_sha256": saved["draft_sha256"], "reviewer_role": role, "checked_loc": "说明书 S_IMPL#2",
+             "outcome": "resolved", "limit_note": ""}
+            for risk, role in roles.items()
+        ]))
+        report = self.root / "report.md"
+        report.write_text("CN99000101A F01 柔性膜片推动节流滑块关闭旁通孔。\n\n"
+                          + appendix.rstrip("\n") + "\n\n## 《核查范围附注》\n本地逐件精读 1 件。\n图件未核，无宿主隔离凭证。\n"
+                          + f"自查 {list(roles.values()).count('self_check')}，"
+                          + f"主控回查 {list(roles.values()).count('coordinator_backcheck')}，独立复核 0。\nformal_ready: false\n",
+                          encoding="utf-8")
+        return report, dispositions
+
+    def test_slice_bytes_match_baseline_with_nonempty_filing_date(self):
+        self.source.write_bytes(("publication,title,claims,description,申请日\n"
+                                 "CN99000101A,折叠机构,1. 一种机构,机构包含支架。,2026-04-28\n").encode())
+        for schema, record_hash, byte_hash, packet_hash in (
+            (reader.LEGACY_BATCH_SCHEMA, "e4ed052668cc36f4d0ae0ecb3c59e047a572ec75e83016e81cade29063a34edb",
+             "3ff88c42b871941b09b2a5102f3f17990686812347969689f319313f74978f83",
+             "5dc68d37598a9a5e4a080548d7947c9adcf9bbc76c02bffd3f7d3dd45da7f4c4"),
+            (reader.BATCH_SCHEMA, "8a6382bf66fb2024dcae9313ba04a4811f775b756856de070817f17840c6553d",
+             "b20f85b39fb4d0e1668479d288786d14961785543969c3d1cc98aecf2f02ad39",
+             "01a99f20e91762bcbcd2daa8588147f3ec76e0b52526fed3406b477e98f5cb41"),
+        ):
+            with self.subTest(schema=schema):
+                ledger, records = reader.build_batch([self.source], "c" * 32, schema=schema)
+                task, = ledger["tasks"]
+                record, = records.values()
+                self.assertNotIn("biblio", record)
+                self.assertEqual(task["content_sha256"],
+                                 "966b446565a14e7742e556c1adf9b401b4c223334fd047670b973a3359eb39a3")
+                self.assertEqual(task["record_sha256"], record_hash)
+                self.assertEqual(hashlib.sha256(self.workflow.canonical(record) + b"\n").hexdigest(), byte_hash)
+                packet = self.dispatch.batch_packet(record)
+                self.assertEqual(hashlib.sha256(self.workflow.canonical(packet) + b"\n").hexdigest(), packet_hash)
+
+    def test_xlsx_resume_after_fifty_and_batched_sync(self):
+        fixture = importlib.import_module("test_render_pages").BatchRecordsTests()
+        fixture.root = self.root
+        rows = [[f"CN9900{number:04d}A", *self.text[1:]] for number in range(1, 201)]
+        self.source = fixture.card_xlsx([("虚构清单", [self.header, *rows])])
+        writer = self.workflow.write_new
+        before = {}
+
+        def interrupted(path, raw, **options):
+            writer(path, raw, **options)
+            if path.parent.name == "records":
+                self.assertEqual(options, {"sync": False})
+                before[path] = path.read_bytes()
+                if len(before) == 50:
+                    raise OSError("模拟进程中断")
+            else:
+                self.assertEqual(options, {})
+
+        with patch.object(self.workflow, "write_new", side_effect=interrupted), self.assertRaises(OSError):
+            self.init_card()
+        self.assertEqual(len(before), 50)
+        self.assertFalse((self.run_dir / "complete.json").exists())
+        with self.assertRaises(ValueError):
+            self.init_card()
+        with (patch.object(self.materials, "batch_records_extended",
+                           wraps=self.materials.batch_records_extended) as parse,
+              patch("os.fsync", wraps=os.fsync) as sync):
+            result = self.init_card(resume_init=True)
+        self.assertEqual(parse.call_count, 1)
+        self.assertEqual(sync.call_count, 4 if os.name == "posix" else 1)
+        self.assertEqual(result["technical_count"], 200)
+        self.assertEqual({path.name for path in self.run_dir.iterdir()},
+                         {"batch.json", "complete.json", "records", "design", "drafts"})
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertEqual(len(list((self.run_dir / "records").iterdir())), 200)
+        with (patch.object(reader, "_read_regular", wraps=reader._read_regular) as reads,
+              patch.object(self.materials, "batch_records_extended", wraps=self.materials.batch_records_extended) as parse,
+              redirect_stdout(StringIO())):
+            self.assertEqual(reader.main(["batch-packet", str(self.run_dir), "--task", "p-cn99000050a",
+                                         "--source", str(self.source)]), 0)
+        self.assertEqual(parse.call_count, 1)
+        self.assertEqual([call.args[0].name for call in reads.call_args_list
+                          if call.args[0].parent.name in {"records", "drafts"}], ["p-cn99000050a.json"])
+        with self.assertRaises(ValueError):
+            self.init_card(resume_init=True)
+
+    def test_resume_refuses_unknown_corrupted_and_changed_inputs(self):
+        writer = self.workflow.write_new
+
+        def stop(path, raw, **options):
+            if path.name == "complete.json":
+                raise OSError("模拟提交前中断")
+            writer(path, raw, **options)
+
+        with patch.object(self.workflow, "write_new", side_effect=stop), self.assertRaises(OSError):
+            self.init_card()
+        record, = (self.run_dir / "records").iterdir()
+        original = record.read_bytes()
+        for path, data in ((self.run_dir / "drafts" / ".reader-detached", b"orphan"),
+                           (record, original + b" "),
+                           (self.source, self.source.read_bytes() + b"\r\n")):
+            saved = path.read_bytes() if path.exists() else None
+            with self.subTest(name=path.name):
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    self.init_card(resume_init=True)
+                self.assertEqual(path.read_bytes(), data)
+                self.assertFalse((self.run_dir / "complete.json").exists())
+                if saved is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(saved)
+
+    def test_two_initialization_resume_processes_commit_once(self):
+        writer = self.workflow.write_new
+
+        def interrupt(path, raw, **kwargs):
+            if path.name == "complete.json":
+                raise OSError("模拟中断")
+            writer(path, raw, **kwargs)
+
+        with patch.object(self.workflow, "write_new", side_effect=interrupt), self.assertRaises(OSError):
+            self.init_card()
+        before = self.workflow.read_json(self.run_dir / "batch.json")
+        command = ("batch-init", self.source, "--output", self.run_dir, "--draft-mode", "card",
+                   "--confirmed", "--question", "旁通孔机理", "--resume-init")
+        self.competing_commands(command, command)
+        _, after = reader.load_batch(self.run_dir)
+        self.assertEqual(after, before)
+        self.assertEqual({entry.name for entry in self.run_dir.iterdir()},
+                         {"batch.json", "complete.json", "records", "design", "drafts"})
+
+    def test_first_save_competing_different_cards_is_exclusive(self):
+        self.init_card()
+        draft = self.card()
+        task = draft["task_id"]
+        inputs = [self.root / "first.json", self.root / "second.json"]
+        for path, problem in zip(inputs, ("入口压力使旁通孔泄漏", "旁通孔泄漏影响阀体进水稳定性")):
+            path.write_bytes(self.workflow.canonical({**draft, "problem": problem}))
+        base = ("batch-save", self.run_dir, "--source", self.source, "--task", task, "--input")
+        winner = self.competing_commands((*base, inputs[0]), (*base, inputs[1]))
+        self.assertEqual((self.run_dir / "drafts" / (task + ".json")).read_bytes(), inputs[winner].read_bytes() + b"\n")
+
+    def test_saved_fact_retirement_survives_multiple_cli_revisions(self):
+        self.init_card()
+        original = self.card()
+        task = original["task_id"]
+        candidate = self.root / "revision.json"
+        candidate.write_bytes(self.workflow.canonical(original))
+        first = self.cmd("batch-save", "--task", task, "--input", candidate)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        revision = self.card()
+        revision["facts"][0]["fact_id"] = "F02"
+        version = json.loads(first.stdout)["draft_sha256"]
+        candidate.write_bytes(self.workflow.canonical(revision))
+        result = self.cmd("batch-save", "--task", task, "--input", candidate, "--expected-draft-sha256", version)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        revision["retired_fact_ids"] = [
+            {key: original["facts"][0][key] for key in ("fact_id", "loc", "quote_span")}
+        ]
+        candidate.write_bytes(self.workflow.canonical(revision))
+        revised = self.cmd("batch-save", "--task", task, "--input", candidate, "--expected-draft-sha256", version)
+        self.assertEqual(revised.returncode, 0, revised.stdout + revised.stderr)
+        version = json.loads(revised.stdout)["draft_sha256"]
+        saved = (self.run_dir / "drafts" / f"{task}.json").read_bytes()
+        revision["facts"][0]["fact_id"] = "F01"
+        candidate.write_bytes(self.workflow.canonical(revision))
+        result = self.cmd("batch-save", "--task", task, "--input", candidate, "--expected-draft-sha256", version)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("退役", result.stdout)
+        self.assertEqual((self.run_dir / "drafts" / f"{task}.json").read_bytes(), saved)
+
+    def test_card_bibliography_suspects_project_values_without_coordinates(self):
+        fixture = importlib.import_module("test_render_pages").BatchRecordsTests()
+        fixture.root = self.root
+        self.source = fixture.card_xlsx([("仅用于来源的表名", [self.header, [*self.text[:-1], ("n", "00061")]])])
+        self.init_card()
+        result = self.cmd("batch-packet", "--task", "p-cn99000101a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        suspect, = payload["biblio_suspects"]
+        self.assertEqual(set(suspect), {"field", "raw_value", "suspect_reason"})
+        self.assertEqual((suspect["field"], suspect["raw_value"]), ("filing_date", "00061"))
+        self.assertNotIn("仅用于来源的表名", result.stdout)
+        self.assertNotIn(str(self.root), result.stdout)
+
+    def test_card_initialization_lists_versionless_hk_wo_as_pending(self):
+        self.save_csv([self.text, ["HK99000101", *self.text[1:]], ["WO2099000101", *self.text[1:]]])
+        card = self.init_card()
+        self.assertEqual((card["technical_count"], card["candidate_count"]), (1, 3))
+        self.assertTrue(all("缺明确公开版次" in issue["detail"] for issue in card["source_issues"]))
+        self.assertEqual(len(card["source_issues"]), 2)
+        slice_result = reader.batch_init([self.source], self.root / "slice", question="旁通孔机理", confirmed=True)
+        self.assertEqual(slice_result["technical_count"], 3)
+        self.assertEqual(slice_result["source_issues"], [])
+
+    def test_scope_and_packet_reuse(self):
+        other = ["CN99000102A", *self.text[1:]]
+        self.save_csv([self.text, other])
+        initialized = self.init_card()
+        task_id = "p-cn99000101a"
+        wrong = self.cmd("batch-packet", "--task", task_id, "--anchor-sha256", "0" * 64, source=False)
+        self.assertEqual(wrong.returncode, 2)
+        self.assertEqual(self.cmd("batch-packet", "--task", task_id, source=False).returncode, 2)
+        anchor = initialized["init_anchor_sha256"]
+        packet = self.cmd("batch-packet", "--task", task_id, "--anchor-sha256", anchor, source=False)
+        self.assertEqual(packet.returncode, 0, packet.stderr)
+        payload = json.loads(packet.stdout)
+        self.assertEqual(payload["record"]["biblio"]["filing_date"], "2026-04-28")
+        for key in ("sheet", "row", "source", "biblio_meta"):
+            self.assertNotIn(key, payload["record"])
+        self.assertNotIn(other[0], packet.stdout)
+        with (patch.object(self.materials, "batch_records_extended", wraps=self.materials.batch_records_extended) as parse,
+              patch.object(reader, "_read_regular", wraps=reader._read_regular) as reads,
+              redirect_stdout(StringIO())):
+            self.assertEqual(reader.main(["batch-packet", str(self.run_dir), "--tasks",
+                                         f"{task_id},p-cn99000102a", "--source", str(self.source)]), 0)
+        self.assertEqual(parse.call_count, 1)
+        records = [call.args[0] for call in reads.call_args_list if call.args[0].parent.name == "records"]
+        self.assertEqual(len(records), 2)
+        with (patch.object(self.materials, "batch_records_extended", side_effect=AssertionError("unexpected parse")),
+              self.assertRaises(reader.CardRunError)):
+            reader.batch_overview(self.run_dir, anchor_sha256="0" * 64)
+
+        manifest = self.run_dir / "batch.json"
+        completion = self.run_dir / "complete.json"
+        path = self.run_dir / "records" / (task_id + ".json")
+        saved = {file: file.read_bytes() for file in (manifest, completion, path)}
+        ledger = self.workflow.read_json(manifest)
+        alternate = self.workflow.read_json(path)
+        alternate["title"] = "虚构备用标题"
+        alternate.pop("record_sha256")
+        alternate["record_sha256"] = self.workflow.fingerprint(alternate)
+        ledger["tasks"][0]["record_sha256"] = alternate["record_sha256"]
+        path.write_bytes(self.workflow.canonical(alternate) + b"\n")
+        manifest.write_bytes(self.workflow.canonical(ledger) + b"\n")
+        completion.write_bytes(self.workflow.canonical(reader.batch_completion(ledger)) + b"\n")
+        self.assertEqual(self.cmd("batch-packet", "--task", task_id).returncode, 2)
+        for file, raw in saved.items():
+            file.write_bytes(raw)
+
+        ledger = self.workflow.read_json(manifest)
+        ledger["tasks"] = ledger["tasks"][:1]
+        manifest.write_bytes(self.workflow.canonical(ledger) + b"\n")
+        completion.write_bytes(self.workflow.canonical(reader.batch_completion(ledger)) + b"\n")
+        (self.run_dir / "records/p-cn99000102a.json").unlink()
+        result = self.cmd("batch-packet", "--task", task_id)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("impact", json.loads(result.stderr))
+
+    def test_overview_navigates_past_affected_seventeenth_item(self):
+        rows = [[f"CN9900{number:04d}A", *self.text[1:]] for number in range(1, 19)]
+        rows[16][2] = rows[16][2].replace("\r\n2. ", "\r\n3. ")
+        self.save_csv(rows)
+        self.init_card()
+        for row in rows[:16]:
+            task = "p-" + row[0].lower()
+            draft = self.card(task)
+            raw = self.workflow.canonical(draft) + b"\n"
+            (self.run_dir / "drafts" / (task + ".json")).write_bytes(raw)
+        report = reader.batch_overview(self.run_dir, sources=[self.source], offset=16, limit=1)
+        self.assertEqual(report["candidate_count"], 18)
+        self.assertEqual(report["first_gap"]["task_id"], "p-cn99000017a")
+        self.assertEqual(report["next_actionable_task"], "p-cn99000018a")
+        self.assertEqual(report["next_offset"], 17)
+        self.assertEqual(report["rows"][0][1], "p-cn99000017a")
+        done = self.card("p-cn99000017a")
+        path = self.root / "affected-card.json"
+        path.write_bytes(self.workflow.canonical(done))
+        result = self.cmd("batch-save", "--task", done["task_id"], "--input", path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        updated = reader.batch_overview(self.run_dir, sources=[self.source], offset=16, limit=1)
+        self.assertEqual(updated["rows"][0][6], "C")
+        self.assertEqual(updated["first_gap"]["task_id"], "p-cn99000017a")
+        self.assertEqual(updated["next_actionable_task"], "p-cn99000018a")
+
+    def test_previous_card_rebinds_only_confirmed_unchanged_card(self):
+        initialized = self.init_card()
+        candidate = self.root / "draft.json"
+        draft = self.card()
+        candidate.write_bytes(self.workflow.canonical(draft))
+        saved = self.cmd("batch-save", "--task", draft["task_id"], "--input", candidate)
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        base = {"previous": self.run_dir, "question": "旁通孔机理", "confirmed": True}
+        with self.assertRaisesRegex(ValueError, "--source"):
+            reader.batch_init([self.source], self.root / "rejected", **base)
+        self.assertFalse((self.root / "rejected").exists())
+        next_dir = self.root / "same"
+        reader.batch_init([self.source], next_dir, previous_anchor_sha256=initialized["init_anchor_sha256"], **base)
+        ledger = self.workflow.read_json(next_dir / "batch.json")
+        updated = self.workflow.read_json(next_dir / "drafts" / (draft["task_id"] + ".json"))
+        self.assertEqual(ledger["draft_mode"], "card")
+        self.assertEqual(updated["run_id"], ledger["run_id"])
+        self.assertEqual(updated["generation"], draft["generation"])
+        self.assertEqual(ledger["carried_drafts"][draft["task_id"]]["draft_sha256"], self.workflow.fingerprint(draft))
+        self.assertNotEqual(updated["record_sha256"], draft["record_sha256"])
+        self.assertEqual(updated["facts"], draft["facts"])
+        cross_dir = self.root / "cross"
+        reader.batch_init([self.source], cross_dir, draft_mode="slice", previous_sources=[self.source], **base)
+        self.assertEqual(list((cross_dir / "drafts").iterdir()), [])
+        self.assertNotIn("draft_mode", self.workflow.read_json(cross_dir / "batch.json"))
+
+    def test_concurrent_save_uses_compare_and_replace_and_strict_json(self):
+        self.init_card()
+        draft = self.card()
+        task = draft["task_id"]
+        candidate = self.root / "draft.json"
+        candidate.write_bytes(self.workflow.canonical(draft))
+        first = self.cmd("batch-save", "--task", task, "--input", candidate)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        sha = json.loads(first.stdout)["draft_sha256"]
+        second = self.cmd("batch-save", "--task", task, "--input", "-", input=candidate.read_text(encoding="utf-8"))
+        self.assertTrue(json.loads(second.stdout)["idempotent"])
+        candidates = [self.root / "a.json", self.root / "b.json"]
+        for path, value in zip(candidates, ["入口压力使旁通孔泄漏", "旁通孔泄漏影响阀体进水稳定性"]):
+            path.write_bytes(self.workflow.canonical({**draft, "problem": value}))
+        base = [sys.executable, "-B", str(SCRIPT), "batch-save", str(self.run_dir), "--source", str(self.source),
+                "--task", task, "--expected-draft-sha256", sha, "--input"]
+        with (subprocess.Popen([*base, str(candidates[0])], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as left,
+              subprocess.Popen([*base, str(candidates[1])], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as right):
+            settled = [process.communicate(timeout=20) for process in (left, right)]
+            self.assertEqual(sorted([left.returncode, right.returncode]), [0, 2], settled)
+            winner = candidates[0] if left.returncode == 0 else candidates[1]
+        stored = self.run_dir / "drafts" / (task + ".json")
+        self.assertEqual(stored.read_bytes(), winner.read_bytes() + b"\n")
+        for raw in (b"\xff", b'{"x":1,"x":2}', b'{"x":"\\ud800"}', b'{"x":"\\u0000"}', b'{"x":1e999}',
+                    b"[" * 70 + b"0" + b"]" * 70):
+            candidate.write_bytes(raw)
+            self.assertEqual(self.cmd("batch-save", "--task", task, "--input", candidate).returncode, 2)
+        self.assertEqual(stored.read_bytes(), winner.read_bytes() + b"\n")
+
+    def test_fixed_sample_requires_review_even_when_card_has_no_risk(self):
+        self.text[2] = ("1. 一种闭环阀，包括阀体和柔性膜片，膜片不连接回流阀。\r\n"
+                        "2. 一种备用闭环阀，包括阀芯，只连接旁通孔。")
+        self.save_csv([self.text])
+        initialized = self.init_card()
+        task = "p-cn99000101a"
+        sampled = initialized["review_plan"]["tasks"][task]
+        self.assertTrue(sampled["selected"])
+        self.assertTrue(sampled["sampled"])
+        self.assertFalse(sampled["mandatory"])
+        card = self.card()
+        card["embodiments_and_tail"]["summary"] = "末段记载出口压降随测试条件改变"
+        card["claim_notes"][1].update(features="阀芯", relation="阀芯与旁通孔之间存在直接连接")
+        card["facts"][0].update(loc="权利要求1", statement="膜片与回流阀隔离",
+                                **self.fixture.entry_quote(self.text[2], "膜片不连接回流阀"))
+        packet = self.root / "candidate.json"
+        packet.write_bytes(self.workflow.canonical(card))
+        stored = self.cmd("batch-save", "--task", task, "--input", packet)
+        self.assertEqual(stored.returncode, 0, stored.stdout + stored.stderr)
+        saved = json.loads(stored.stdout)
+        self.assertEqual(saved["risk_signals"], [])
+        appendix = self.cmd("batch-pack", "--emit-appendix")
+        self.assertEqual(appendix.returncode, 0, appendix.stderr)
+        report = self.root / "report.md"
+        note = ("## 《核查范围附注》\n本地逐件精读 1 件。\n图件未核，无宿主隔离凭证。\n"
+                "自查 0，主控回查 {backchecks}，独立复核 0。\nformal_ready: false\n")
+        body = "CN99000101A F01 膜片与回流阀隔离以避免支路反向连通。\n\n" + appendix.stdout + "\n"
+        report.write_text(body + note.format(backchecks=0), encoding="utf-8")
+        receipt = self.root / "approved.json"
+        args = ("--report", report, "--write-receipt", receipt)
+        risk = f"RS-{task}-selected_review_item"
+        missing = self.cmd("batch-verify-report", *args)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        self.assertTrue(any(risk in issue for issue in json.loads(missing.stdout)["blocking_issues"]))
+        self.assertFalse(receipt.exists())
+        dispositions = self.root / "dispositions.json"
+        row = {"task_id": task, "risk_id": risk, "record_sha256": card["record_sha256"], "draft_sha256": saved["draft_sha256"],
+               "reviewer_role": "self_check", "checked_loc": "权利要求1及正文", "outcome": "resolved", "limit_note": ""}
+        dispositions.write_bytes(self.workflow.canonical([row]))
+        alone = self.cmd("batch-verify-report", *args, "--dispositions", dispositions)
+        self.assertEqual(alone.returncode, 1, alone.stdout + alone.stderr)
+        self.assertIn(f"入选抽审须主控回查或独立复核 [{task}/{risk}]", json.loads(alone.stdout)["blocking_issues"])
+        self.assertFalse(receipt.exists())
+        dispositions.write_bytes(self.workflow.canonical([dict(row, reviewer_role="coordinator_backcheck")]))
+        report.write_text(body + note.format(backchecks=1), encoding="utf-8")
+        signed = self.cmd("batch-verify-report", *args, "--dispositions", dispositions)
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        self.assertEqual(self.workflow.read_json(receipt)["role_counts"]["coordinator_backcheck"], 1)
+
+    def test_mandatory_source_review_requires_its_own_disposition(self):
+        self.text[2] += "\r\n3."
+        self.save_csv([self.text])
+        report, dispositions, options, _ = self.ready_receipt(review_mode="economy")
+        task = "p-cn99000101a"
+        status, _, _, _ = reader.batch_state(self.run_dir, sources=[self.source])
+        selection = status["review_plan"]["tasks"][task]
+        self.assertTrue(selection["mandatory"])
+        self.assertTrue(selection["selected"])
+        self.assertFalse(selection["sampled"])
+        risk = f"RS-{task}-selected_review_item"
+        rows = self.workflow.read_json(dispositions)
+        self.assertEqual(sum(row["risk_id"] == risk for row in rows), 1)
+        count = sum(row["reviewer_role"] == "coordinator_backcheck" for row in rows)
+        report.write_text(report.read_text(encoding="utf-8").replace(f"主控回查 {count}", f"主控回查 {count - 1}"),
+                          encoding="utf-8")
+        dispositions.write_bytes(self.workflow.canonical([row for row in rows if row["risk_id"] != risk]))
+        verdict = reader.batch_verify_report(self.run_dir, report, **options)
+        self.assertEqual(verdict["exit_code"], 1, verdict)
+        self.assertTrue(any(risk in issue for issue in verdict["blocking_issues"]))
+        self.assertFalse(any("verify_empty_claim_stub" in issue for issue in verdict["blocking_issues"]))
+
+    def test_local_report_receipt_and_stage_closure(self):
+        self.save_csv([self.text, ["CN99000201S", "虚构外观", "", "", "2026-04-28"]])
+        initialized = self.init_card()
+        task = "p-cn99000101a"
+        candidate = self.root / "draft.json"
+        candidate.write_bytes(self.workflow.canonical(self.card()))
+        saved = self.cmd("batch-save", "--task", task, "--input", candidate)
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        stage_path = self.root / "stage.json"
+        stage = self.cmd("batch-export", "--stage", "--output", stage_path)
+        self.assertEqual(stage.returncode, 0, stage.stderr)
+        stage_payload = self.workflow.read_json(stage_path)
+        self.assertTrue(stage_payload["card_notes"][task]["section_notes"])
+        self.assertEqual(stage_payload["unread_tasks"], [])
+        pack = self.cmd("batch-pack", "--tasks", "p-cn99000201s," + task)
+        self.assertEqual(pack.returncode, 0, pack.stderr)
+        packed = json.loads(pack.stdout)
+        self.assertEqual([row["task_id"] for row in packed["items"]], [task, "p-cn99000201s"])
+        self.assertNotIn("description", packed["items"][0])
+        self.assertEqual(packed["items"][0]["fact_ids"], ["F01"])
+        appendix = self.cmd("batch-pack", "--emit-appendix")
+        self.assertEqual(appendix.returncode, 0, appendix.stderr)
+        report, dispositions = self.report_files(packed["items"][0], json.loads(saved.stdout), appendix.stdout)
+        receipt = self.root / "receipt.json"
+        args = ("--report", report, "--dispositions", dispositions)
+        verify = self.cmd("batch-verify-report", *args, "--write-receipt", receipt, "--require-body-all-tech")
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.assertEqual(self.workflow.read_json(receipt)["scope_anchor_status"], "current_sources_only")
+        self.assertEqual(self.cmd("batch-verify-receipt", *args, "--receipt", receipt).returncode, 0)
+        anchored = self.cmd("batch-verify-report", *args, "--anchor-sha256", initialized["init_anchor_sha256"])
+        self.assertEqual(json.loads(anchored.stdout)["scope_anchor_status"], "externally_pinned")
+        self.assertEqual(self.cmd("batch-verify-report", *args, "--write-receipt", self.run_dir / "receipt.json").returncode, 2)
+        original = self.source.read_bytes()
+        lock = reader._batch_lock
+
+        @contextmanager
+        def changed_at_lock(directory):
+            with lock(directory):
+                self.source.write_bytes(original + b"\r\n")
+                yield
+
+        second_receipt = self.root / "interrupted-receipt.json"
+        with patch.object(reader, "_batch_lock", changed_at_lock), self.assertRaises(reader.CardRunError):
+            reader.batch_verify_report(self.run_dir, report, sources=[self.source], dispositions=dispositions,
+                                       write_receipt=second_receipt)
+        self.assertFalse(second_receipt.exists())
+        self.source.write_bytes(original)
+        previous_bytes = dispositions.read_bytes()
+        dispositions.write_bytes(previous_bytes + b"\n")
+        self.assertEqual(self.cmd("batch-verify-receipt", *args, "--receipt", receipt).returncode, 1)
+        dispositions.write_bytes(previous_bytes)
+        with report.open("ab") as stream:
+            stream.write(b"\n")
+        self.assertEqual(self.cmd("batch-verify-receipt", *args, "--receipt", receipt).returncode, 1)
+        for artifact in (packed, self.workflow.read_json(receipt), self.card(),
+                         reader.batch_overview(self.run_dir, sources=[self.source])):
+            self.assertTrue(reader._is_batch_artifact(artifact))
+        self.assertFalse(reader._is_batch_artifact({"format": "card", "extension": "legacy"}))
+
+    def ready_receipt(self, **init_options):
+        self.init_card(**init_options)
+        draft = self.card()
+        path = self.root / "draft.json"
+        path.write_bytes(self.workflow.canonical(draft))
+        source_args = {"sources": [self.source]}
+        task = draft["task_id"]
+        saved = reader.batch_save(self.run_dir, task, path, **source_args)
+        packed = reader.batch_pack(self.run_dir, tasks=task, **source_args)["items"][0]
+        appendix = reader.batch_pack(self.run_dir, emit_appendix=True, **source_args)
+        report, dispositions = self.report_files(packed, saved, appendix)
+        options = {"dispositions": dispositions, **source_args}
+        self.assertTrue(reader.batch_verify_report(self.run_dir, report, **options)["can_issue"])
+        return report, dispositions, options, self.run_dir / "drafts" / f"{task}.json"
+
+    def test_receipt_checks_source_at_publication_and_rechecks_after_commit(self):
+        report, dispositions, options, _ = self.ready_receipt()
+        original = self.source.read_bytes()
+        sync = os.fsync
+
+        def change_while_staging(fd):
+            sync(fd)
+            self.source.write_bytes(original + b"\r\n")
+
+        receipt = self.root / "out" / "receipt.json"
+        with patch("os.fsync", change_while_staging), self.assertRaisesRegex(reader.CardRunError, "原件"):
+            reader.batch_verify_report(self.run_dir, report, write_receipt=receipt, **options)
+        self.assertFalse(receipt.exists())
+        self.source.write_bytes(original)
+        writer = self.workflow.write_new
+
+        def change_after_publication(target, raw, **kwargs):
+            writer(target, raw, **kwargs)
+            self.source.write_bytes(original + b"\r\n")
+
+        with patch.object(self.workflow, "write_new", change_after_publication):
+            verdict = reader.batch_verify_report(self.run_dir, report, write_receipt=receipt, **options)
+        self.assertTrue(receipt.exists())
+        self.assertTrue(verdict["committed_unverified_stale"])
+        self.assertEqual(verdict["exit_code"], 2)
+        self.assertFalse(verdict["can_issue"])
+        self.assertIn("原件", verdict["blocking_issues"][-1])
+        self.assertEqual(self.cmd("batch-verify-receipt", "--report", report, "--receipt", receipt,
+                                  "--dispositions", dispositions).returncode, 2)
+
+    def test_receipt_fences_late_interleaved_dependency_changes(self):
+        report, dispositions, options, draft = self.ready_receipt()
+        batch = self.run_dir / "batch.json"
+        cases = (
+            (False, dispositions, report),
+            (True, dispositions, report),
+            (True, report, draft),
+            (True, report, batch),
+        )
+        capture = reader._capture_and_verify_receipt_deps
+        read = reader._read_regular
+
+        def check_interleave(after_write, trigger_path, edited_path, receipt):
+            in_phase = False
+            changed = False
+            original = edited_path.read_bytes()
+
+            def observe_phase(*args, **kwargs):
+                nonlocal in_phase
+                in_phase = (kwargs.get("committed") is not None) == after_write
+                try:
+                    return capture(*args, **kwargs)
+                finally:
+                    in_phase = False
+
+            def interleave(path, limit):
+                nonlocal changed
+                if in_phase and not changed and path == trigger_path:
+                    edited_path.write_bytes(original + b"\n")
+                    changed = True
+                return read(path, limit)
+
+            with (patch.object(reader, "_capture_and_verify_receipt_deps", observe_phase),
+                  patch.object(reader, "_read_regular", interleave)):
+                if after_write:
+                    result = reader.batch_verify_report(self.run_dir, report, write_receipt=receipt, **options)
+                    self.assertEqual(result["exit_code"], 2, result)
+                    self.assertTrue(result["committed_unverified_stale"])
+                    self.assertIn(str(edited_path), result["changed_paths"])
+                else:
+                    with self.assertRaises(reader.ReceiptDependenciesChanged) as error:
+                        reader.batch_verify_report(self.run_dir, report, write_receipt=receipt, **options)
+                    self.assertIn(str(edited_path), error.exception.changed_paths)
+            self.assertTrue(changed)
+            self.assertEqual(receipt.exists(), after_write)
+            edited_path.write_bytes(original)
+
+        for index, (after_write, trigger_path, edited_path) in enumerate(cases):
+            with self.subTest(after_write=after_write, trigger=trigger_path.name, changed=edited_path.name):
+                check_interleave(after_write, trigger_path, edited_path, self.root / f"interleaved-{index}.json")
 
 
 if __name__ == "__main__":

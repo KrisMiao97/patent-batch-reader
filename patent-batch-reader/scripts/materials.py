@@ -17,14 +17,18 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 from xml.parsers import expat
 
+import workflow_v2
 from workflow_v2 import (
     canonical,
     digest_bytes,
@@ -2286,6 +2290,16 @@ BATCH_HEADERS = {
     "description": ("description", "specification", "说明书", "说明书正文"),
     "abstract": ("abstract", "摘要"),
 }
+BATCH_BIBLIO_HEADERS = {
+    "applicant": ("当前申请(专利权)人", "当前申请专利权人", "专利权人", "申请人",
+                  "current assignee", "assignee", "applicant"),
+    "application_number": ("申请号", "application number", "application no"),
+    "filing_date": ("申请日", "filing date", "application date"),
+    "publication_date": ("公开(公告)日", "公开公告日", "公开日", "公告日", "publication date"),
+    "ipc": ("IPC分类号", "IPC", "IPC主分类号", "主分类号", "ipc classification"),
+    "family": ("简单同族", "同族", "同族公开号", "simple family", "patent family"),
+    "legal_status": ("当前法律状态", "法律状态", "legal status"),
+}
 BATCH_ID = re.compile(r"([A-Z]{2})[ \-]*([0-9]+(?:[ ./\-][0-9]+)*)(?:[ \-]*([A-Z][0-9]?))?", re.ASCII)
 BATCH_VERSION = re.compile(r"[A-Z][0-9]?", re.ASCII)
 BATCH_TECH_KIND = re.compile(r"[ABCTUY][0-9]?", re.ASCII)
@@ -2303,6 +2317,10 @@ def batch_header_key(value):
 
 
 BATCH_HEADER_FIELDS = {batch_header_key(alias): field for field, aliases in BATCH_HEADERS.items() for alias in aliases}
+BATCH_BIBLIO_FIELDS = {
+    batch_header_key(alias): (field, rank)
+    for field, aliases in BATCH_BIBLIO_HEADERS.items() for rank, alias in enumerate(aliases)
+}
 
 
 def batch_identity(publication):
@@ -2415,13 +2433,131 @@ def batch_column(index):
     return label
 
 
-def batch_table(rows, sheet, preview, *, read_cells=None):
+class BiblioColumn(NamedTuple):
+    field: str
+    rank: int
+    header: str
+
+
+class BiblioCell(NamedTuple):
+    raw: str
+    kind: str
+    date1904: bool | None = None
+
+
+def batch_biblio_columns(cells: dict[str, Any]) -> dict[str, BiblioColumn]:
+    columns = {}
+    for column, header in cells.items():
+        if isinstance(header, str) and (match := BATCH_BIBLIO_FIELDS.get(batch_header_key(header))):
+            columns[column] = BiblioColumn(*match, header)
+    return columns
+
+
+def biblio_serial(cell: BiblioCell, value: str) -> tuple[str, str, str | None]:
+    if cell.date1904 is None:
+        return value, "suspect_kept", "工作簿日期系统未能确定"
+    if re.fullmatch(r"[0-9]{8}", value):
+        return value, "suspect_kept", "八位数字可能是 YYYYMMDD，需核对原值"
+    if cell.kind == "n" and re.match(r"[+-]?0[0-9]", value):
+        return value, "suspect_kept", "日期数值词形有前导零，需核对原值"
+    try:
+        serial = Decimal(value)
+    except InvalidOperation:
+        return value, "suspect_kept", "日期数值格式无效"
+    epoch = date(1904, 1, 1) if cell.date1904 else date(1899, 12, 31)
+    maximum = (date.max - epoch).days + (0 if cell.date1904 else 1)
+    if not serial.is_finite() or not 0 <= serial <= maximum:
+        return value, "suspect_kept", "日期序号为负、非有限值或超界"
+    if serial != serial.to_integral_value():
+        return value, "suspect_kept", "日期序号含时间"
+    if not cell.date1904 and serial == 60:
+        return value, "suspect_kept", "1900 日期系统的序号 60 无有效日历日期"
+    days = int(serial) - (1 if not cell.date1904 and serial > 60 else 0)
+    conversion = "excel_serial_1904" if cell.date1904 else "excel_serial_1900"
+    if cell.kind == "xls_date":
+        conversion = "xls_date"
+    return (epoch + timedelta(days=days)).isoformat(), conversion, None
+
+
+def biblio_value(field: str, cell: BiblioCell) -> tuple[str, str, str | None]:
+    value = cell.raw.strip()
+    if field in {"filing_date", "publication_date"}:
+        if cell.kind in {"n", "xls_date"}:
+            return biblio_serial(cell, value)
+        if re.match(r"[0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}(?:日)?[Tt ]+[0-9]", value):
+            return value, "suspect_kept", "日期含时间"
+        if cell.kind == "d":
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                try:
+                    date.fromisoformat(value)
+                except ValueError:
+                    pass
+                else:
+                    return value, "iso_date", None
+            return value, "suspect_kept", "ISO 单元格缺少有效的纯日期"
+        if cell.kind != "text" or re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", value):
+            return value, "suspect_kept", "日期缺少明确的日历格式或日期类型"
+    if field == "application_number":
+        if re.fullmatch(r"0[0-9]+(?:\.[0-9]+)?", value):
+            return value, "suspect_kept", "申请号含前导零，需保留原值核对"
+        if re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?[Ee][+-]?[0-9]+", value):
+            return value, "suspect_kept", "科学计数形式的申请号可能已失去精度"
+        if cell.kind in {"n", "scalar"} and len(value.removesuffix(".0").replace(".", "")) > 15:
+            return value, "suspect_kept", "长申请号的电子表格数值可能已失去精度"
+    return value, "text" if cell.kind == "text" else "scalar", None
+
+
+def batch_bibliography(
+    cells: dict[str, Any], columns: dict[str, BiblioColumn], expansion: OutputBudget,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    biblio: dict[str, str] = {}
+    meta: dict[str, dict[str, Any]] = {}
+    ranks: dict[str, int] = {}
+    for column, mapping in columns.items():
+        value = cells.get(column)
+        if isinstance(value, BiblioCell):
+            cell = value
+        elif isinstance(value, str):
+            cell = BiblioCell(value, "text")
+        else:
+            continue
+        if not cell.raw.strip():
+            continue
+        if any(re.search(r"[\0\ud800-\udfff]", text) for text in (cell.raw, mapping.header)):
+            raise ValueError("可选著录项或列名含无效字符")
+        # Repeated references to a shared string count even in losing aliases.
+        expansion.add_text(cell.raw)
+        field, rank, header = mapping
+        best_rank = ranks.get(field)
+        if best_rank is not None and rank >= best_rank:
+            if rank == best_rank and cell.raw.strip() != meta[field]["raw_value"].strip():
+                reason = "同优先级列有不同非空值"
+                original = meta[field]["suspect_reason"]
+                meta[field]["conversion"] = "suspect_kept"
+                if not original:
+                    meta[field]["suspect_reason"] = reason
+                elif reason not in original:
+                    meta[field]["suspect_reason"] = f"{reason}，{original}"
+                biblio[field] = meta[field]["raw_value"].strip()
+            continue
+        normalized, conversion, reason = biblio_value(field, cell)
+        ranks[field] = rank
+        biblio[field] = normalized
+        meta[field] = {"column": column, "header": header, "raw_value": cell.raw,
+                       "conversion": conversion, "suspect_reason": reason}
+    return biblio, meta
+
+
+def batch_table(rows, sheet, preview, *, read_cells=None, biblio_expansion: OutputBudget | None = None):
     columns, header_columns, empty_rows = None, set(), []
+    biblio_columns: dict[str, BiblioColumn] = {}
     for item in rows:
         if read_cells is not None and not isinstance(item, BatchRowProblem):
             number, raw_cells = item
             try:
-                item = number, read_cells(raw_cells, number, columns)
+                cells = (read_cells(raw_cells, number, columns) if biblio_expansion is None
+                         else read_cells(raw_cells, number, columns, biblio_columns))
+                item = number, cells
             except ValueError as exc:
                 item = BatchRowProblem(sheet, number, str(exc))
         if not isinstance(item, BatchRowProblem):
@@ -2434,6 +2570,8 @@ def batch_table(rows, sheet, preview, *, read_cells=None):
             if columns is None:
                 columns = batch_fields(cells, f"{sheet} 第 {number} 行", require_identity=True)
                 header_columns = set(cells)
+                if biblio_expansion is not None:
+                    biblio_columns = batch_biblio_columns(cells)
                 continue
         elif columns is None:
             raise BatchMappingError(item.detail)
@@ -2449,17 +2587,24 @@ def batch_table(rows, sheet, preview, *, read_cells=None):
                 raise ValueError(f"{sheet} 第 {number} 行含表头范围之外的值")
             values = {field: cells.get(column) for field, column in columns.items()
                       if read_cells is None or not preview or field in BATCH_PREVIEW_FIELDS}
-            yield batch_record(values, columns.copy(), sheet, number, preview)
+            record = batch_record(values, columns.copy(), sheet, number, preview)
+            if biblio_expansion is not None:
+                biblio, meta = batch_bibliography(cells, biblio_columns, biblio_expansion)
+                if biblio:
+                    record.update(biblio=biblio, biblio_meta=meta)
+            yield record
+        except ExtractionLimit:
+            raise
         except ValueError as exc:
             yield BatchRowProblem(sheet, number, str(exc))
     if columns is None:
         raise BatchMappingError(f"{sheet} 没有可识别表头")
 
 
-def spreadsheet_table(rows, sheet, preview, *, read_cells=None):
+def spreadsheet_table(rows, sheet, preview, *, read_cells=None, biblio_expansion: OutputBudget | None = None):
     rows = iter(rows)
     try:
-        yield from batch_table(rows, sheet, preview, read_cells=read_cells)
+        yield from batch_table(rows, sheet, preview, read_cells=read_cells, biblio_expansion=biblio_expansion)
     except BatchMappingError as exc:
         # Keep validating worksheet structure even when its document rows cannot be mapped.
         for _ in rows:
@@ -2467,7 +2612,7 @@ def spreadsheet_table(rows, sheet, preview, *, read_cells=None):
         yield BatchRowProblem(sheet, 0, str(exc), False)
 
 
-def delimited_batch(raw, sep, preview):
+def delimited_batch(raw, sep, preview, *, biblio_expansion: OutputBudget | None = None):
     sheet = "CSV" if sep == "," else "TSV"
 
     def rows():
@@ -2490,7 +2635,7 @@ def delimited_batch(raw, sep, preview):
             except ValueError as exc:
                 yield BatchRowProblem(sheet, number, str(exc))
 
-    return batch_table(rows(), sheet, preview)
+    return batch_table(rows(), sheet, preview, biblio_expansion=biblio_expansion)
 
 
 class BatchXmlBuilder(ET.TreeBuilder):
@@ -2585,7 +2730,7 @@ def xlsx_string(elem):
     return "".join(xlsx_text(node.text or "") for node in xlsx_text_nodes(elem))
 
 
-def xlsx_cell_content(cell, strings, where):
+def xlsx_cell_content(cell, strings, where, *, biblio: bool = False, date1904: bool | None = False):
     if cell.find(XLSX_MAIN + "f") is not None:
         raise ValueError(f"{where} 含公式，不能采用缓存值")
     values = cell.findall(XLSX_MAIN + "v")
@@ -2607,6 +2752,8 @@ def xlsx_cell_content(cell, strings, where):
             raise ValueError(f"{where} 的共享字符串下标无效")
         return strings[int(value)]
     if kind in {"n", "d", "b"}:
+        if biblio:
+            return BiblioCell(value, kind, date1904)
         # Non-text metadata may define a nonempty row, but cannot become patent text.
         return False
     raise ValueError(f"{where} 含错误值或未知单元格类型")
@@ -2632,7 +2779,10 @@ def xlsx_text_presence(content):
     return presence
 
 
-def xlsx_row_cells(row, strings, name, number, selected_columns):
+def xlsx_row_cells(
+    row, strings, name, number, selected_columns, *,
+    biblio_columns: dict[str, BiblioColumn] | None = None, date1904: bool | None = False,
+):
     cells = {}
     last_column = 0
     for cell in row:
@@ -2651,7 +2801,8 @@ def xlsx_row_cells(row, strings, name, number, selected_columns):
         if not last_column < index <= MAX_BATCH_COLUMNS:
             raise ValueError(f"{where} 的 XLSX 列重复、逆序或越界")
         column = batch_column(index)
-        content = xlsx_cell_content(cell, strings, where)
+        content = (xlsx_cell_content(cell, strings, where, biblio=True, date1904=date1904)
+                   if biblio_columns and column in biblio_columns else xlsx_cell_content(cell, strings, where))
         if selected_columns is None or column in selected_columns:
             cells[column] = xlsx_value(content)
         else:
@@ -2680,19 +2831,32 @@ def xlsx_rows(sheet, name):
         last_row = number
 
 
-def xlsx_table(sheet, strings, name, preview):
-    def read_cells(row, number, fields):
+def xlsx_table(
+    sheet, strings, name, preview, *,
+    biblio_expansion: OutputBudget | None = None, date1904: bool | None = False,
+):
+    def read_cells(row, number, fields, biblio_columns: dict[str, BiblioColumn] | None = None):
         if row is None:
             return {}
         selected = None
         if preview and fields is not None:
             selected = {column for field, column in fields.items() if field in BATCH_PREVIEW_FIELDS}
-        return xlsx_row_cells(row, strings, name, number, selected)
+        return xlsx_row_cells(row, strings, name, number, selected, biblio_columns=biblio_columns, date1904=date1904)
 
-    yield from spreadsheet_table(xlsx_rows(sheet, name), name, preview, read_cells=read_cells)
+    yield from spreadsheet_table(xlsx_rows(sheet, name), name, preview, read_cells=read_cells,
+                                 biblio_expansion=biblio_expansion)
 
 
-def xlsx_batch(raw, preview, sheet_order):
+def xlsx_date_system(workbook: ET.Element) -> bool | None:
+    properties = workbook.findall(XLSX_MAIN + "workbookPr")
+    if not properties:
+        return False
+    if len(properties) > 1:
+        return None
+    return {"0": False, "false": False, "1": True, "true": True}.get(properties[0].get("date1904", "0"))
+
+
+def xlsx_batch(raw, preview, sheet_order, *, biblio_expansion: OutputBudget | None = None):
     try:
         boundary = check_docx_directory(raw)
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -2725,6 +2889,7 @@ def xlsx_batch(raw, preview, sheet_order):
             workbook = xlsx_part(package, workbook_path, XLSX_MAIN + "workbook")
             if workbook.find(XLSX_MAIN + "externalReferences") is not None:
                 raise ValueError("XLSX 工作簿含外部引用")
+            date1904 = xlsx_date_system(workbook) if biblio_expansion is not None else False
             workbook_rels = relations.get(workbook_path, {})
             shared = xlsx_relation_by_type(workbook_rels, "sharedStrings", optional=True)
             shared_nodes = ([] if shared is None else
@@ -2745,7 +2910,8 @@ def xlsx_batch(raw, preview, sheet_order):
                 seen_parts.add(sheet_path)
                 sheet = xlsx_part(package, sheet_path, XLSX_MAIN + "worksheet")
                 sheet_order.append(sheet_name)
-                yield from xlsx_table(sheet, strings, sheet_name, preview)
+                yield from xlsx_table(sheet, strings, sheet_name, preview,
+                                      biblio_expansion=biblio_expansion, date1904=date1904)
     except ValueError as exc:
         # The bounded ZIP reader is shared with DOCX; report this input's format.
         raise ValueError(str(exc).replace("DOCX", "XLSX")) from exc
@@ -2784,7 +2950,30 @@ def guard_biff8(stream):
         raise ValueError("XLS BIFF8 缺少完整工作簿或工作表")
 
 
-def xls_batch(raw, preview, sheet_order):
+def xls_card_table(sheet: Any, datemode: object, expansion: OutputBudget):
+    day_system = bool(datemode) if type(datemode) is int and datemode in (0, 1) else None
+    cell_type = getattr(sheet, "cell_type", None)
+
+    def read_cells(
+        values: list[Any], number: int, _fields: dict[str, str] | None, biblio_columns: dict[str, BiblioColumn],
+    ) -> dict[str, Any]:
+        cells: dict[str, Any] = {}
+        for index, value in enumerate(values):
+            column = batch_column(index + 1)
+            if column in biblio_columns and isinstance(value, (int, float)):
+                kind = cell_type(number - 1, index) if cell_type is not None else None
+                # xlrd cell types 2/3/4 are number/date/boolean. An error is never source text.
+                if kind not in {None, 2, 3, 4}:
+                    raise ValueError(f"{sheet.name} 第 {number} 行的 {column} 列含错误值或未知单元格类型")
+                value = BiblioCell(str(value), "xls_date" if kind == 3 else "scalar", day_system)
+            cells[column] = value
+        return cells
+
+    rows = ((number + 1, sheet.row_values(number)) for number in range(sheet.nrows))
+    yield from spreadsheet_table(rows, sheet.name, False, read_cells=read_cells, biblio_expansion=expansion)
+
+
+def xls_batch(raw, preview, sheet_order, *, biblio_expansion: OutputBudget | None = None):
     try:
         xlrd = importlib.import_module("xlrd")
         compdoc = importlib.import_module("xlrd.compdoc")
@@ -2816,10 +3005,13 @@ def xls_batch(raw, preview, sheet_order):
                 sheet = book.sheet_by_index(index)
                 length_check(sheet.ncols, MAX_BATCH_COLUMNS, "XLS 列数")
                 length_check(sheet.nrows, MAX_BATCH_ROWS, "XLS 行数")
+                sheet_order.append(sheet.name)
+                if biblio_expansion is not None:
+                    yield from xls_card_table(sheet, getattr(book, "datemode", None), biblio_expansion)
+                    continue
                 rows = ((number + 1, {batch_column(col + 1): value
                                        for col, value in enumerate(sheet.row_values(number))})
                         for number in range(sheet.nrows))
-                sheet_order.append(sheet.name)
                 yield from spreadsheet_table(rows, sheet.name, preview)
         finally:
             book.release_resources()
@@ -3281,8 +3473,324 @@ def html_batch(raw, preview):
         yield BatchRowProblem("HTML", 0, "HTML 表格外还有归属不明的文献结构，文献数量待核", False)
 
 
+CARD_HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
+CARD_BODY_HEADING = re.compile(
+    r"^[ \t]*(?:[一二三四五六七八九十0-9]+[、.．][ \t]*)?"
+    r"(?:技术领域|背景技术|发明内容|实用新型内容|附图说明|具体实施方式|详细实施方式|"
+    r"实施例(?:[一二三四五六七八九十0-9]+)?)(?=[ \t:：\r\n]|$)", re.MULTILINE,
+)
+CARD_ABSTRACT_HEADING = re.compile(r"[ \t]*(?:(?:English[ \t]+)?Abstract|英文摘要)(?:[ \t]*[:：]|[ \t]*$)",
+                                   re.IGNORECASE)
+CARD_CHINESE_ABSTRACT = re.compile(r"^[ \t]*(?:(?:中文)?摘要(?:[ \t]*[:：\r\n]|[ \t]*$)|[（(]57[)）])", re.MULTILINE)
+CARD_ENGLISH_INTRO = re.compile(
+    r"(?i)(?:The present (?:invention|disclosure|application)|This invention|The invention|"
+    r"Provided is|(?:A|An) [^.\n]{1,120} (?:is|are) (?:disclosed|provided))\b",
+)
+CARD_TRUNCATION_MARKER = re.compile(
+    r"[\[【（(](?:\s*(?:(?:正文|文本|内容)?(?:已|被)?截断|truncated|\.{3}|…+)\s*)[\]】）)]$"
+    r"|(?:^|\n)[ \t]*(?:内容已截断|文本已截断|此处截断|\.{3}|……)$", re.IGNORECASE,
+)
+CARD_CLAIM_LEAD = re.compile(r"(?:其特征在于|包括|包含|由以下|如下|分别为|设有|连接于|"
+                             r"其中|所述|以及|或者|和|或|与|及|[,，、:：;；])$")
+CARD_BARE_CLAIM_NUMBER = re.compile(r"(?:^|\n)[ \t]*(?:权利要求[ \t]*)?[0-9０-９]+[.．、:：)]?$")
+CARD_TABLE_TITLE = re.compile(
+    r"[ \t]*表[ \t]*[0-9０-９一二三四五六七八九十]+([^。！？|\t]*)",
+)
+CARD_TABLE_REFERENCE = ("所示", "显示", "给出", "列出", "可见", "中", "及", "与", "和", "的", "为")
+CARD_TABLE_ROW = re.compile(r"\||│|\t|\S {2,}\S|^\s*\S+\s+[-+−]?\d+(?:[.,]\d+)?(?:\s*\S+)?\s*$")
+
+
+def card_english_tail(text: str) -> tuple[int, int] | None:
+    end = len(text.rstrip())
+    start = cursor = end
+    heading = None
+    for line in reversed(text[:end].splitlines(keepends=True)):
+        cursor -= len(line)
+        if CARD_ABSTRACT_HEADING.match(line):
+            heading = cursor
+            break
+        if CARD_HAN.search(line):
+            break
+        if line.strip():
+            start = cursor
+    if heading is not None:
+        start = heading
+    if not 0 < start < end:
+        return None
+    body, tail = text[:start], text[start:end]
+    marker = CARD_ABSTRACT_HEADING.match(tail)
+    english = tail[marker.end():].lstrip() if marker else tail.lstrip()
+    if CARD_HAN.search(english) or len(re.findall(r"\b[A-Za-z]{2,}\b", english)) < 6:
+        return None
+    if not marker and not CARD_ENGLISH_INTRO.match(english):
+        return None
+    chinese_chars = len(CARD_HAN.findall(body))
+    if chinese_chars < 8 or chinese_chars * 3 < len(re.findall(r"[A-Za-z]", body)):
+        return None
+    last_section = max((match.start() for match in CARD_BODY_HEADING.finditer(body)), default=-1)
+    last_abstract = max((match.start() for match in CARD_CHINESE_ABSTRACT.finditer(body)), default=-1)
+    if last_abstract > last_section or (last_section < 0 and chinese_chars < 24):
+        return None
+    return start, end
+
+
+def card_unclosed_claim_bracket(text: str) -> int | None:
+    pairs = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
+    translations = str.maketrans("（）［］｛｝", "()[]{}")
+    opened: list[tuple[str, int]] = []
+    for index, char in enumerate(text.translate(translations)):
+        if char in pairs:
+            opened.append((pairs[char], index))
+        elif opened and char == opened[-1][0]:
+            opened.pop()
+    return opened[-1][1] if opened else None
+
+
+def card_truncation(
+    text: str, field: str, *, full_length: int, removed_tail: bool = False,
+) -> tuple[str, int, int, str] | None:
+    end = len(text.rstrip())
+    body = text[:end]
+    if marker := CARD_TRUNCATION_MARKER.search(body):
+        return "confirmed_missing", marker.start(), end, "原文末尾带有明确的截断标记"
+    if full_length >= 32700:
+        return "suspect", max(0, end - 40), end, "原文字数接近或达到电子表格单元格长度上限"
+    if field == "claims":
+        if number := CARD_BARE_CLAIM_NUMBER.search(body):
+            return "suspect", number.start(), end, "末尾有权项号，未见该项文字"
+        if (opener := card_unclosed_claim_bracket(body)) is not None:
+            return "suspect", opener, end, "权项末尾有未闭合括号"
+    chinese = CARD_HAN.search(body[-400:]) is not None
+    if not chinese:
+        return None
+    if (field == "claims" or removed_tail or end >= 1200) and (lead := CARD_CLAIM_LEAD.search(body)):
+        return "suspect", lead.start(), end, "正文收在连接标点或引导词处"
+    if field == "description" and end >= 1200 and re.search(r"[\u3400-\u9fff]$", body):
+        last = re.split(r"[。！？.!?\r\n]", body[-400:])[-1].lstrip()
+        if len(CARD_HAN.findall(last)) >= 12 and not card_is_table_title(last):
+            return "suspect", end - len(last), end, "中文说明书有效正文的末句未见结束标点"
+    return None
+
+
+def card_is_table_title(line: str) -> bool:
+    match = CARD_TABLE_TITLE.fullmatch(line)
+    return bool(match and not match[1].lstrip().startswith(CARD_TABLE_REFERENCE))
+
+
+def card_empty_tables(text: str) -> Iterator[tuple[int, int]]:
+    lines = text.splitlines(keepends=True)
+    start = 0
+    for index, line in enumerate(lines):
+        title = line.rstrip()
+        if card_is_table_title(title):
+            next_row = index + 1
+            while next_row < len(lines) and not lines[next_row].strip():
+                next_row += 1
+            if next_row == len(lines) or CARD_TABLE_ROW.search(lines[next_row]) is None:
+                yield start, start + len(title)
+        start += len(line)
+
+
+CARD_INID_LABEL = re.compile(r"[（(]([0-9]{2})[)）]")
+CARD_ID_LABEL = re.compile(
+    r"(?P<parent_application>分案原申请(?:号|数据)|原申请号|母案申请号|parent application(?: number)?)"
+    r"|(?P<parent_filing_date>原申请日|母案申请日|parent filing date)"
+    r"|(?P<embedded_publication>公开[（(]公告[)）]号|公开公告号|申请公布号|授权公告号|专利公开号|公开号|公告号|"
+    r"publication (?:number|no\.?))"
+    r"|(?P<application_number>申请号|application (?:number|no\.?))"
+    r"|(?P<filing_date_embedded>申请日|filing date|application date)", re.IGNORECASE,
+)
+CARD_INID_FIELDS = {"10": "embedded_publication", "11": "embedded_publication", "21": "application_number",
+                    "22": "filing_date_embedded", "62": "parent_application"}
+CARD_PUBLICATION_VALUE = re.compile(
+    r"[A-Z]{2}[ -]*[0-9]+(?:[./-][0-9]+)*(?:[ -]*[A-Z][0-9]?)?(?![0-9A-Z])", re.IGNORECASE,
+)
+CARD_APPLICATION_VALUE = re.compile(r"(?:[A-Z]{2}[ -]*)?[0-9]{4,}(?:\.[0-9X])?(?![0-9A-Z])", re.IGNORECASE)
+CARD_DATE_VALUE = re.compile(r"([0-9]{4})[-/.年]([0-9]{1,2})[-/.月]([0-9]{1,2})日?(?![0-9])")
+CARD_BIBLIO_END = re.compile(
+    r"^[ \t]*(?:[（(]57[)）]|(?:摘要|权利要求书|Abstract|Background(?: of the invention)?)"
+    r"(?=[ \t]*[:：\r\n]|[ \t]*$)|(?:现有技术|对比文件|引用文献)(?=[ \t:：\r\n]|$))",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def card_filing_date(value: str) -> str | None:
+    if match := CARD_DATE_VALUE.fullmatch(value.strip()):
+        year, month, day = map(int, match.groups())
+        try:
+            return date(year, month, day).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def card_header_value(field: str, value: str) -> tuple[str, int] | None:
+    if field == "embedded_publication":
+        match = CARD_PUBLICATION_VALUE.match(value)
+        if match and match[0][:2].upper() in BATCH_COUNTRIES:
+            return match[0].upper(), match.end()
+    elif field in {"application_number", "parent_application"}:
+        if match := CARD_APPLICATION_VALUE.match(value):
+            return match[0], match.end()
+    elif (match := CARD_DATE_VALUE.match(value)) and not re.match(r"[Tt ]+[0-9]", value[match.end():]):
+        return card_filing_date(match[0]) or match[0], match.end()
+    return None
+
+
+CARD_HEADER_AMBIGUITY = "说明书首部存在不同的"
+
+
+def card_identity_header(description: str) -> tuple[dict[str, dict[str, list[int]]], list[int] | None, bool]:
+    prefix = description[:1500]
+    for boundary in (CARD_BODY_HEADING, CARD_BIBLIO_END):
+        if heading := boundary.search(prefix):
+            prefix = prefix[:heading.start()]
+    fields: dict[str, dict[str, list[int]]] = {}
+    evidence: list[tuple[int, int]] = []
+    divisional = False
+    offset = 0
+    lines = prefix.splitlines(keepends=True)
+    for index, raw_line in enumerate(lines):
+        line = raw_line.rstrip("\r\n")
+        start = len(line) - len(line.lstrip())
+        # INID subfields can share one line. Free-text labels must start a line.
+        codes = list(CARD_INID_LABEL.finditer(line, start)) if CARD_INID_LABEL.match(line, start) else []
+        parts = [(CARD_INID_FIELDS[code[1]], code.start(), code.end(),
+                  codes[index + 1].start() if index + 1 < len(codes) else len(line))
+                 for index, code in enumerate(codes) if code[1] in CARD_INID_FIELDS]
+        if not parts and (label := CARD_ID_LABEL.match(line, start)) and label.lastgroup:
+            parts = [(label.lastgroup, start, label.end(), len(line))]
+        for field, left, value_start, right in parts:
+            # INID codes can be followed by a written label, colon, or bare value.
+            remaining = line[value_start:right]
+            label_start = right - len(remaining.lstrip())
+            if (label := CARD_ID_LABEL.match(line, label_start, right)) and label.lastgroup == field:
+                value_start = label.end()
+            remainder = line[value_start:right]
+            value = remainder.lstrip(" \t:：")
+            value_offset = offset + right - len(value)
+            if not value and right == len(line) and index + 1 < len(lines):
+                following = lines[index + 1]
+                value = following.lstrip().rstrip("\r\n")
+                value_offset = offset + len(raw_line) + len(following) - len(following.lstrip())
+            parsed = card_header_value(field, value)
+            if parsed and (value_offset + parsed[1] < 1500 or len(description) <= 1500):
+                span = (offset + left, value_offset + parsed[1])
+                fields.setdefault(field, {}).setdefault(parsed[0], list(span))
+                evidence.append(span)
+                if (field == "parent_application" and (matched_date := CARD_DATE_VALUE.search(value, parsed[1]))
+                        and (normalized := card_filing_date(matched_date[0]))):
+                    date_span = (offset + left, value_offset + matched_date.end())
+                    fields.setdefault("parent_filing_date", {}).setdefault(normalized, list(date_span))
+                    evidence.append(date_span)
+            if field in {"parent_application", "parent_filing_date"}:
+                divisional = True
+                evidence.append((offset + left, offset + right))
+        offset += len(raw_line)
+    span = [min(left for left, _ in evidence), max(right for _, right in evidence)] if evidence else None
+    return fields, span, divisional
+
+
+def card_identity_facts(record: dict[str, Any], description: str) -> list[dict[str, Any]]:
+    publication = record.get("publication", "")
+    if not isinstance(publication, str) or not publication.upper().startswith(("HK", "WO")):
+        return []
+    header, span, divisional = card_identity_header(description)
+    if span is None:
+        return []
+    biblio = record.get("biblio", {})
+    filing_date = biblio.get("filing_date")
+    filing_meta = record.get("biblio_meta", {}).get("filing_date", {})
+    table_date = card_filing_date(filing_date) if filing_date and not filing_meta.get("suspect_reason") else None
+    values = {field: next(iter(alternatives)) if len(alternatives) == 1 else None
+              for field, alternatives in header.items()}
+    publication_embedded = values.get("embedded_publication")
+    date_embedded = values.get("filing_date_embedded")
+    events: list[tuple[str, str]] = []
+    if publication_embedded and re.sub(r"[ ./-]", "", publication_embedded.upper()) != re.sub(
+        r"[ ./-]", "", publication.upper(),
+    ):
+        events.append(("embedded_pub_mismatch", "表内公开号与说明书首部明确标注的内嵌公开号不一致"))
+    if table_date and date_embedded and card_filing_date(date_embedded) not in {None, table_date}:
+        events.append(("filing_date_mismatch", "表内申请日与说明书首部标注的申请日不一致，需核对日期所指的申请"))
+    if divisional:
+        events.append(("divisional_notice", "说明书首部标注了分案原申请信息，需核对分案的实际递交记录"))
+    fields = {"embedded_publication": "内嵌公开号", "application_number": "申请号",
+              "filing_date_embedded": "内嵌申请日", "parent_application": "原申请号", "parent_filing_date": "原申请日"}
+    ambiguities = [
+        (field, value, position) for field, alternatives in header.items() if len(alternatives) > 1
+        for value, position in alternatives.items()
+    ]
+    if not events and not ambiguities:
+        events.append(("unknown", "说明书首部有著录信息，现有字段不足以确认文献身份关系"))
+    base = {"table_pub": publication, "embedded_publication": publication_embedded,
+            "application_number": values.get("application_number", biblio.get("application_number")),
+            "filing_date_table": table_date or filing_date, "filing_date_embedded": date_embedded,
+            "parent_application": values.get("parent_application"), "parent_filing_date": values.get("parent_filing_date")}
+    facts = [{**base, "conflict_type": code, "span": span.copy(), "detail": detail} for code, detail in events]
+    facts.extend(
+        {**base, field: value, "conflict_type": "unknown", "span": position,
+         "detail": f"{CARD_HEADER_AMBIGUITY}{fields[field]}，该字段归属待核"}
+        for field, value, position in sorted(ambiguities, key=lambda item: item[2])
+    )
+    return [dict(fact, fact_id=f"ID{index:02d}") for index, fact in enumerate(facts, 1)]
+
+
+def detect_card_record_defects(record: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Locate source evidence using offsets in the original fields after removing a leading BOM."""
+    defects: list[dict[str, Any]] = []
+    # The separate W2 candidate supplies the shared constant when integrated.
+    rules_version = getattr(workflow_v2, "CARD_RULES_VERSION", 1)
+    defect_size = 0
+
+    def add(code: str, kind: str, field: str, start: int, end: int, detail: str) -> None:
+        nonlocal defect_size
+        defect = {"id": f"D{len(defects) + 1:02d}", "rules_version": rules_version, "code": code,
+                  "kind": kind, "severity": "medium" if code == "foreign_english_tail" else "high",
+                  "field": field, "start": start, "end": end, "detail": detail}
+        defect_size += len(canonical(defect))
+        length_check(defect_size, MAX_BATCH_BYTES, "原件疑点容量")
+        defects.append(defect)
+
+    description = record.get("description", "").removeprefix("\ufeff")
+    claims = record.get("claims", "").removeprefix("\ufeff")
+    tail = card_english_tail(description)
+    body = description
+    if tail:
+        add("foreign_english_tail", "suspect", "description", *tail, "中文说明书末尾另有独立英文摘要块")
+        body = description[:tail[0]]
+    for field, value, length, removed in (("description", body, len(description), bool(tail)),
+                                          ("claims", claims, len(claims), False)):
+        if truncation := card_truncation(value, field, full_length=length, removed_tail=removed):
+            kind, start, end, detail = truncation
+            add(f"{field}_truncated", kind, field, start, end, detail)
+    for field, value in (("description", body), ("claims", claims)):
+        for start, end in card_empty_tables(value):
+            add("empty_table_placeholder", "confirmed_missing", field, start, end, "表题之后未见表体行")
+    facts = card_identity_facts(record, description)
+    for fact in facts:
+        if (fact["conflict_type"] in {"embedded_pub_mismatch", "filing_date_mismatch"}
+                or fact["detail"].startswith(CARD_HEADER_AMBIGUITY)):
+            start, end = fact["span"]
+            add("identity_conflict", "suspect", "description", start, end, fact["detail"])
+    return defects, facts
+
+
 def batch_records(path: Path, *, preview=False) -> list[dict]:
     """Read one batch file, or report safe partial rows if rows or worksheet mappings fail."""
+    return _batch_records(path, preview=preview)
+
+
+def batch_records_extended(
+    path: Path, *, preview: bool = False, card_mode: bool = False, raw_bytes: bytes | None = None,
+) -> list[dict[str, Any]]:
+    """Read an existing batch source with optional card fields and pre-read source bytes."""
+    return _batch_records(path, preview=preview, card_mode=card_mode and not preview, raw_bytes=raw_bytes)
+
+
+def _batch_records(
+    path: Path, *, preview: bool, card_mode: bool = False, raw_bytes: bytes | None = None,
+) -> list[dict[str, Any]]:
     suffix = path.suffix.lower()
     if suffix not in BATCH_EXTENSIONS:
         raise ValueError("批量资料格式不受支持；可用 CSV、TSV、XLSX、可选 XLS、结构化 JSON/XML/HTML")
@@ -3292,17 +3800,20 @@ def batch_records(path: Path, *, preview=False) -> list[dict]:
         reject_reparse_ancestors(path)
         if not path.is_file():
             raise ValueError("批量资料必须是单个普通文件")
-        raw = bounded_bytes(path, MAX_BATCH_BYTES)
+        raw = bounded_bytes(path, MAX_BATCH_BYTES) if raw_bytes is None else raw_bytes
+        if raw_bytes is not None:
+            length_check(len(raw), MAX_BATCH_BYTES, path.name)
         spreadsheets = {".xlsx": xlsx_batch, ".xls": xls_batch}
         handlers = {".json": json_batch, ".xml": xml_batch, ".html": html_batch, ".htm": html_batch}
         sheet_order: list[str] = []
+        expansion = OutputBudget({"max_text_bytes": MAX_BATCH_BYTES}) if card_mode else None
         if suffix in {".csv", ".tsv"}:
-            rows = delimited_batch(raw, "," if suffix == ".csv" else "\t", preview)
+            rows = delimited_batch(raw, "," if suffix == ".csv" else "\t", preview, biblio_expansion=expansion)
         elif suffix in spreadsheets:
-            rows = spreadsheets[suffix](raw, preview, sheet_order)
+            rows = spreadsheets[suffix](raw, preview, sheet_order, biblio_expansion=expansion)
         else:
             rows = handlers[suffix](raw, preview)
-        records: list[dict] = []
+        records: list[dict[str, Any]] = []
         problems: list[BatchRowProblem] = []
         text_size = row_count = 0
         for record in rows:
@@ -3312,8 +3823,19 @@ def batch_records(path: Path, *, preview=False) -> list[dict]:
             if isinstance(record, BatchRowProblem):
                 problems.append(record)
                 continue
-            text_size += sum(len(record.get(field, "")) for field in BATCH_HEADERS)
+            text_size += sum(len(record.get(field, "").encode("utf-8")) if card_mode else len(record.get(field, ""))
+                             for field in BATCH_HEADERS)
             length_check(text_size, MAX_BATCH_BYTES, "批量文字字符数")
+            if card_mode:
+                if record["kind"] == "technical":
+                    defects, facts = detect_card_record_defects(record)
+                    if defects:
+                        record["source_defects"] = defects
+                    if facts:
+                        record["identity_facts"] = facts
+                for key in ("biblio", "biblio_meta", "source_defects", "identity_facts"):
+                    if key in record:
+                        text_size += len(bounded_canonical(record[key], MAX_BATCH_BYTES - text_size, "批量文字和扩展数据容量"))
             records.append(record)
         if problems:
             raise BatchRowsError(records, problems, sheet_order=sheet_order)

@@ -453,6 +453,29 @@ class MixedBatchIntegrationTests(unittest.TestCase):
         record_paths = [next((self.run_dir / directory).glob("*.json")) for directory in ("records", "design")]
         return [json.loads(path.read_bytes()) for path in record_paths]
 
+    def test_card_never_enters_host_protocols(self):
+        self.init_run(("CN99000101A", *self.technical[1:]), options=("--draft-mode", "card"))
+        directory, ledger = reader.load_batch(self.run_dir)
+        record = json.loads(next((directory / "records").iterdir()).read_bytes())
+        host = create_autospec(dispatch.ReviewBatchHost, instance=True)
+        output = self.root / "report.json"
+        for call in (
+            lambda: reader.batch_state(directory, host=host),
+            lambda: reader.batch_export(directory, output, host=host),
+            lambda: reader.batch_export(directory, output, stage=True, host=host),
+            lambda: dispatch.export_batch(directory, output, host=host),
+            lambda: dispatch.propose_review_registration(directory, record["task_id"], "核对", host=host, ordered_at=3),
+            lambda: dispatch.directory_review_snapshot(host, ledger, ledger["review_policy"]),
+            lambda: dispatch._assess_directory([], host, ledger, {}, complete=True, allow_receipts=True),
+            lambda: dispatch._verify_batch_snapshot({}, {record["task_id"]: {"record": record}}, ledger["run_id"]),
+            lambda: dispatch.batch_packet(record),
+        ):
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, "card"):
+                call()
+        self.assertEqual(host.mock_calls, [])
+        host.verified_batch.assert_not_called()
+        self.assertFalse(output.exists())
+
     def write_draft(self, record, *, partial=False):
         draft = {key: record[key] for key in dispatch.DRAFT_BINDING}
         draft.update(claims=[{"number": 1, "kind": "independent", "subject": "开关组件",

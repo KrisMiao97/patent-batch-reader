@@ -1252,9 +1252,11 @@ class WorkflowTests(unittest.TestCase):
         root = SCRIPTS.parent
         version = re.search(r'(?m)^  version: "([\d.]+)"\s*$', (root / "SKILL.md").read_text(encoding="utf-8"))
         self.assertIsNotNone(version)
-        self.assertEqual(version.group(1), "2026.12.13")
+        assert version is not None
+        self.assertEqual(version.group(1), "2026.12.23")
         maintenance = (root / "MAINTENANCE.md").read_text(encoding="utf-8")
-        self.assertIn(f"## {version.group(1)} DOCX 预检与外观批量建档", maintenance)
+        self.assertIn("## 2026.12.13 DOCX 预检与外观批量建档", maintenance)
+        self.assertIn("## 2026.12.23 大批量精读卡与五维报告终验", maintenance)
         self.assertEqual(len(RELEASE_PATHS), 53)
         self.assertEqual(release_files(root), RELEASE_PATHS)
         references = [root / name for name in RELEASE_MARKDOWN if name.startswith("references/")]
@@ -1263,6 +1265,9 @@ class WorkflowTests(unittest.TestCase):
         pair = skill + (root / "references/reading-method.md").stat().st_size
         triple = pair + (root / "references/records.md").stat().st_size
         total = skill + sum(path.stat().st_size for path in references)
+        self.assertLessEqual(triple, 22974)
+        self.assertLessEqual(total - skill, 58880)
+        self.assertLessEqual(total, 64847)
         for actual, limit, old, reduction in ((pair, 14500, 22684, 36),
                                               (triple, 23000, 36467, 37),
                                               (total, 65000, 99996, 35)):
@@ -3302,6 +3307,920 @@ class BatchReadingTest(unittest.TestCase):
                 result = wf.check_reading(record, altered)
                 self.assertFalse(result["text_complete"])
                 self.assertEqual(result[f"missing_{field}"], missing)
+
+
+
+class CardWorkflowTests(unittest.TestCase):
+    passage = "柔性膜片推动节流滑块，旁通孔随位移逐步关闭。"
+    observation = "在入口压力0.5MPa的工况下，实测出口压降从80kPa降至42kPa。"
+
+    def record(self, **updates):
+        record = {
+            "publication": "HK99000101A", "title": "多段折叠式清洁滚筒机构",
+            "kind": "technical", "task_id": "p-hk99000101a", "run_id": "card-run", "generation": 1,
+            "claims": "1. 一种闭环阀，包括阀体和柔性膜片，膜片连接节流滑块。\r\n"
+                      "3. 根据权利要求1所述的闭环阀，旁通孔连通流道。",
+            "description": f"专利说明书\r\n技术领域\r\n{self.passage}\r\n"
+                           f"背景技术\r\n入口压力升高会使旁通孔泄漏。\r\n"
+                           f"具体实施方式\r\n涡旋座内开设导流槽。\r\n"
+                           f"实施例二\r\n{self.passage}\r\n{self.observation}\r\n",
+        }
+        record.update(updates)
+        record["record_sha256"] = wf.fingerprint(record)
+        return record
+
+    def entry_quote(self, text, value, start=0):
+        start = text.index(value, start)
+        return {"quote": value, "quote_span": [start, start + len(value)]}
+
+    def depth_note(self, source, bounds, summary):
+        start, end = bounds
+        quote = next(
+            line for line in reversed(source[start:end].splitlines())
+            if len(line) >= 8
+        )
+        return {"summary": summary, **self.entry_quote(source, quote, start)}
+
+    def card(self, record, plan):
+        claims = record["claims"].removeprefix("\ufeff")
+        description = record["description"].removeprefix("\ufeff")
+        section_notes = [
+            {"section_id": row["id"], **self.depth_note(description, [row["start"], row["end"]],
+                                                       "膜片联动节流滑块调节旁通孔流量")}
+            for row in plan["sections"] if row["substantial"]
+        ]
+        claim_notes = []
+        for entry in plan["claims"]:
+            start, end = entry["span"]
+            quote = claims[start:end].strip()
+            note = {"entry_index": entry["entry_index"], "kind": entry["kind"],
+                    **self.entry_quote(claims, quote, start)}
+            if entry["kind"] == "independent":
+                note.update(subject="闭环阀", features="阀体与柔性膜片", relation="柔性膜片驱动节流滑块")
+            elif entry["kind"] == "dependent":
+                note.update(parents=entry["parents"], addition="旁通孔连通阀体内流道", is_key=True)
+            else:
+                note["note"] = ("原位仅留项号，未见权项正文" if entry.get("empty_stub")
+                                else "原句保留闭环阀的连接描述，引用方向待核")
+            claim_notes.append(note)
+        section = section_notes[-1]
+        identity_notes = [
+            {"fact_id": fact["fact_id"], "relation": {"filing_date_mismatch": "date_conflict",
+             "divisional_notice": "divisional_notice"}.get(fact["conflict_type"], "unknown"), "table_pub": fact["table_pub"],
+             "embedded_pub": fact["embedded_publication"], "date_note": "申请日依表内字段与内嵌页并列记载"}
+            for fact in plan["identity_facts"]
+        ]
+        return {
+            "format": "card", "card_rules_version": 1,
+            **{key: record[key] for key in ("task_id", "run_id", "generation", "record_sha256")},
+            "section_notes": section_notes, "claim_notes": claim_notes,
+            "facts": [{"fact_id": "F01", "category": "机理", "loc": section["section_id"],
+                       "statement": "膜片联动节流滑块以关闭旁通孔", "quote": section["quote"],
+                       "quote_span": section["quote_span"]}],
+            "problem": "旁通孔在入口压力升高时泄漏", "core_route": "柔性膜片感受入口压力并阻断旁通",
+            "mechanism": "柔性膜片推动节流滑块关闭旁通孔", "conditions_and_params": "入口压力改变位移",
+            "embodiments_and_tail": self.depth_note(description, plan["tail_span"], "末段归纳旁通孔的流量调节"),
+            "claimed_effects": [{"effect": "已核说明书和权利要求，未见效果试验", "evidence_level": "none_disclosed",
+                                 "evidence_quote": "", "evidence_span": None}],
+            "identity_notes": identity_notes,
+            "anomaly_responses": [{"defect_id": defect["id"], "code": defect["code"], "detail": defect["detail"],
+                                   "impact": "末尾权项缺少正文，无法判断该项结构" if defect["code"] == "claims_truncated"
+                                   else "权项的从属范围或身份归属需逐条复核",
+                                   "limited_scope": "末尾权项正文残缺，仅据已提供的权项归纳"
+                                   if defect["code"] == "claims_truncated" else "登记原文字段，保留编号与来源疑点"}
+                                  for defect in plan["all_defects"]],
+            "conclusion_scope": {"confirmed": "柔性膜片和节流滑块共同调整旁通孔",
+                                 "limited_or_unconfirmed": "末尾权项缺少正文，仅据已提供文字判断"
+                                 if any(entry.get("empty_stub") for entry in plan["claims"]) else "未核附图"},
+        }
+
+    def identity(self, *, embedded: str | None = "CN99000101A"):
+        return {"fact_id": "ID01", "table_pub": "HK99000101A", "embedded_publication": embedded,
+                "application_number": None, "filing_date_table": "2026-04-28", "filing_date_embedded": "2025-12-30",
+                "parent_application": None, "parent_filing_date": None, "span": [0, 28],
+                "conflict_type": "embedded_pub_mismatch" if embedded else "filing_date_mismatch",
+                "detail": "申请日须依各自的著录来源核对"}
+
+    def test_write_new_optional_fsync_and_directory_errors(self):
+        import errno
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve()
+            path = directory / "fixture.txt"
+            with patch.object(wf.os, "fsync") as sync:
+                wf.write_new(path, b"first", sync=False)
+                sync.assert_not_called()
+                wf.write_new(path.with_name("default.txt"), b"default")
+                sync.assert_called_once()
+                with self.assertRaises(FileExistsError):
+                    wf.write_new(path, b"second", sync=False)
+            self.assertEqual(path.read_bytes(), b"first")
+            if os.name == "posix":
+                with patch.object(wf.os, "fsync", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+                    wf.sync_directory(directory)
+                with patch.object(wf.os, "fsync", side_effect=OSError(errno.EIO, "I/O")):
+                    with self.assertRaises(OSError) as caught:
+                        wf.sync_directory(directory)
+                    self.assertEqual(caught.exception.errno, errno.EIO)
+
+    def test_plan_keeps_duplicate_missing_cycle_and_pending_instances(self):
+        record = self.record(claims=(
+            "\ufeff1. 一种闭环阀，包括阀体。\r\n"
+            "1. 一种导向阀，包括浮动阀芯及阀座。\r\n"
+            "3. 根据权利要求4所述的闭环阀，具有旁通孔。\r\n"
+            "4. 根据权利要求3所述的闭环阀，具有旁通座。\r\n"
+            "5. 一种调节装置，包括权利要求9所述的闭环阀。\r\n"
+            "一种低噪阀，包括浮动套。\r\n"
+            "7. 无法识别的阀体图示片段。"
+        ))
+        plan = wf.card_reading_plan(record)
+        claims = plan["claims"]
+        self.assertEqual([entry["entry_index"] for entry in claims], list(range(7)))
+        self.assertEqual([entry["number"] for entry in claims], [1, 1, 3, 4, 5, None, 7])
+        self.assertEqual([entry["raw_number"] for entry in claims[:2]], ["1", "1"])
+        self.assertEqual([entry["reference_pending"] for entry in claims[2:5]], [True, True, True])
+        self.assertIn("循环", claims[2]["pending_reason"])
+        self.assertIn("循环", claims[3]["pending_reason"])
+        self.assertEqual(claims[-1]["kind"], "unknown")
+        codes = [row["code"] for row in plan["all_defects"]]
+        self.assertEqual(codes.count("claim_duplicate_number"), 2)
+        self.assertEqual(codes.count("claim_reference_pending"), 3)
+        self.assertEqual(len({row["id"] for row in plan["all_defects"]}), len(codes))
+        draft = self.card(record, plan)
+        self.assertTrue(wf.check_card(record, draft, plan=plan)["valid"])
+        draft["anomaly_responses"] = draft["anomaly_responses"][:1]
+        self.assertFalse(wf.check_card(record, draft, plan=plan)["valid"])
+
+    def test_natural_sections_span_and_200_character_body(self):
+        record = self.record(description="\ufeff" + self.record()["description"])
+        plan = wf.card_reading_plan(record)
+        self.assertEqual([section["id"] for section in plan["sections"]],
+                         ["S_PREAMBLE#1", "S_FIELD#1", "S_BG#1", "S_IMPL#1", "S_IMPL#2"])
+        source = record["description"][1:]
+        self.assertEqual("".join(source[entry["start"]:entry["end"]] for entry in plan["sections"]), source)
+        self.assertIn("\r\n", source)
+        quote = self.entry_quote(source, self.passage, plan["tail_span"][0])
+        draft = self.card(record, plan)
+        draft["embodiments_and_tail"].update(quote)
+        self.assertTrue(wf.check_card(record, draft)["valid"])
+        draft["embodiments_and_tail"].update(self.entry_quote(source, self.passage))
+        self.assertFalse(wf.check_card(record, draft)["valid"])
+
+        body = (self.passage * 20)[:200]
+        short = self.record(description=body)
+        short_plan = wf.card_reading_plan(short)
+        self.assertEqual(short_plan["tail_span"], [0, 200])
+        self.assertEqual([row["id"] for row in short_plan["sections"]], ["S_BODY#1"])
+        self.assertTrue(wf.check_card(short, self.card(short, short_plan))["valid"])
+        for description in ("", " \r\n ", "技术领域\r\n具体实施方式", "占位符", short["title"]):
+            with self.subTest(description=description):
+                empty = self.record(description=description, claims="权利要求书")
+                empty_plan = wf.card_reading_plan(empty)
+                self.assertIsNone(empty_plan["tail_span"])
+                self.assertEqual([row["code"] for row in empty_plan["all_defects"]].count("empty_text"), 2)
+                self.assertFalse(wf.check_card(empty, None)["valid"])
+
+    def test_card_closed_types_and_previous_anomalies(self):
+        record = self.record()
+        plan = wf.card_reading_plan(record)
+        good = self.card(record, plan)
+        for key, value in (("reading_coverage", "complete"), ("generation", True), ("card_rules_version", True)):
+            with self.subTest(key=key):
+                self.assertFalse(wf.check_card(record, dict(good, **{key: value}))["valid"])
+        bad = deepcopy(good)
+        bad["claim_notes"][1]["parents"] = [True]
+        self.assertFalse(wf.check_card(record, bad)["valid"])
+        bad = deepcopy(good)
+        bad["claim_notes"][0]["entry_index"] = False
+        self.assertFalse(wf.check_card(record, bad)["valid"])
+        bad = deepcopy(good)
+        bad["section_notes"][0]["quote_span"][0] = True
+        self.assertFalse(wf.check_card(record, bad)["valid"])
+        previous = deepcopy(good)
+        previous["anomaly_responses"].append({"defect_id": "R01", "code": "reader_found", "detail": "出口示意图需核",
+                                              "impact": "出口位置仍待核", "limited_scope": "限文字结构描述"})
+        self.assertFalse(wf.check_card(record, good, previous_draft=previous)["valid"])
+
+    def test_identity_only_allows_exact_structured_fact(self):
+        for embedded in (None, "CN99000101A"):
+            with self.subTest(embedded=embedded):
+                record = self.record(identity_facts=[self.identity(embedded=embedded)])
+                draft = self.card(record, wf.card_reading_plan(record))
+                self.assertTrue(wf.check_card(record, draft)["valid"])
+                self.assertEqual(draft["identity_notes"][0]["embedded_pub"], embedded)
+                bad = deepcopy(draft)
+                bad["identity_notes"][0]["date_note"] += "，参考ＣＮ９９０００１０２Ａ"
+                self.assertFalse(wf.check_card(record, bad)["valid"])
+                bad = deepcopy(draft)
+                bad["identity_notes"][0]["embedded_pub"] = "CN99000102A"
+                self.assertFalse(wf.check_card(record, bad)["valid"])
+                bad = deepcopy(draft)
+                bad["identity_notes"][0]["table_pub"] = "CN99000101A"
+                self.assertFalse(wf.check_card(record, bad)["valid"])
+
+    def test_embedded_publication_requires_family_evidence_for_family_claim(self):
+        identity = self.identity()
+        record = self.record(identity_facts=[identity])
+        draft = self.card(record, wf.card_reading_plan(record))
+        self.assertEqual(draft["identity_notes"][0]["relation"], "unknown")
+        self.assertTrue(wf.check_card(record, draft)["valid"])
+        draft["identity_notes"][0]["relation"] = "same_family_embedded_cn"
+        self.assertFalse(wf.check_card(record, draft)["valid"])
+        confirmed = self.record(identity_facts=[identity], biblio={"family": "CN99000101A"})
+        draft.update(record_sha256=confirmed["record_sha256"])
+        self.assertTrue(wf.check_card(confirmed, draft)["valid"])
+
+    def test_long_single_sentence_requires_a_real_late_excerpt(self):
+        paragraph = ("柔性膜片调节节流滑块，入口压力保持稳定，" * 200)[:2655] + "。"
+        for heading in ("", "具体实施方式\n"):
+            with self.subTest(heading=heading):
+                record = self.record(description=heading + paragraph)
+                plan = wf.card_reading_plan(record)
+                self.assertGreaterEqual(plan["tail_span"][0], len(heading) + len(paragraph) // 2)
+                self.assertLess(plan["tail_span"][0], len(record["description"]) - 8)
+                draft = self.card(record, plan)
+                self.assertTrue(wf.check_card(record, draft)["valid"])
+                draft["embodiments_and_tail"].update(self.entry_quote(record["description"], paragraph[:8]))
+                review = wf.check_card(record, draft)
+                self.assertEqual(review["reading_coverage"], "incomplete")
+                self.assertTrue(any("embodiments_and_tail" in issue for issue in review["issues"]))
+
+    def test_only_an_exact_truncated_final_claim_stub_can_be_read_with_limits(self):
+        claims = "1. 一种闭环阀，包括阀体和柔性膜片，膜片连接节流滑块。\r\n2."
+        record = self.record(claims=claims)
+        plan = wf.card_reading_plan(record)
+        self.assertEqual(plan["claims"][-1]["entry_index"], 1)
+        self.assertTrue(plan["claims"][-1]["empty_stub"])
+        self.assertEqual(plan["claims"][-1]["kind"], "unknown")
+        self.assertIn("claims_truncated", {defect["code"] for defect in plan["all_defects"]})
+        draft = self.card(record, plan)
+        complete = wf.check_card(record, draft)
+        self.assertEqual(complete["reading_coverage"], "complete", complete)
+        self.assertEqual(complete["conclusion_scope_status"], "limited")
+        number_only = deepcopy(draft)
+        number_only["claim_notes"][-1].update(self.entry_quote(record["claims"], "2", plan["claims"][-1]["span"][0]))
+        self.assertTrue(wf.check_card(record, number_only)["valid"])
+        for change in ("moved_span", "unanswered_truncation", "no_conclusion_limit"):
+            with self.subTest(change=change):
+                bad = deepcopy(draft)
+                if change == "moved_span":
+                    bad["claim_notes"][-1]["quote_span"] = [0, 2]
+                elif change == "unanswered_truncation":
+                    bad["anomaly_responses"] = [row for row in bad["anomaly_responses"] if row["code"] != "claims_truncated"]
+                else:
+                    bad["conclusion_scope"]["limited_or_unconfirmed"] = "未核附图"
+                self.assertFalse(wf.check_card(record, bad)["valid"])
+        empty = self.record(claims="1.")
+        self.assertFalse(wf.check_card(empty, self.card(empty, wf.card_reading_plan(empty)))["valid"])
+
+    def test_revision_needs_a_new_fact_id_after_evidence_moves(self):
+        record = self.record()
+        plan = wf.card_reading_plan(record)
+        previous = self.card(record, plan)
+        last = plan["sections"][-1]
+        replacements = [
+            {"loc": last["id"], **self.entry_quote(record["description"], self.passage, last["start"])},
+            {"loc": "S_BG#1", **self.entry_quote(record["description"], "入口压力升高会使旁通孔泄漏。")},
+        ]
+        for replacement in replacements:
+            with self.subTest(replacement=replacement):
+                changed = deepcopy(previous)
+                changed["facts"][0].update(replacement)
+                self.assertTrue(wf.check_card(record, changed)["valid"])
+                verdict = wf.check_card(record, changed, previous_draft=previous)
+                self.assertTrue(any("使用新的事实 ID" in issue for issue in verdict["issues"]))
+                changed["facts"][0]["fact_id"] = "F02"
+                self.assertFalse(wf.check_card(record, changed, previous_draft=previous)["valid"])
+                changed["retired_fact_ids"] = [
+                    {key: previous["facts"][0][key] for key in ("fact_id", "loc", "quote_span")}
+                ]
+                self.assertTrue(wf.check_card(record, changed, previous_draft=previous)["valid"])
+
+    def test_fact_id_cannot_be_reused_after_retirement_or_on_punctuation_overlap(self):
+        text = "阀芯开启旁通孔，膜片推动节流滑块关闭出水口。"
+        record = self.record(description=self.record()["description"] + text)
+        plan = wf.card_reading_plan(record)
+        old = self.card(record, plan)
+        fact = old["facts"][0]
+        fact.update(statement="阀芯开启旁通孔", **self.entry_quote(record["description"], "阀芯开启旁通孔，"))
+        self.assertTrue(wf.check_card(record, old)["valid"])
+        moved = deepcopy(old)
+        moved["facts"][0].update(statement="膜片推动滑块关闭出水口",
+                                 **self.entry_quote(record["description"], "，膜片推动节流滑块关闭出水口"))
+        self.assertTrue(wf.check_card(record, moved)["valid"])
+        self.assertFalse(wf.check_card(record, moved, previous_draft=old)["valid"])
+        moved["facts"][0]["fact_id"] = "F02"
+        moved["retired_fact_ids"] = [{key: fact[key] for key in ("fact_id", "loc", "quote_span")}]
+        self.assertTrue(wf.check_card(record, moved, previous_draft=old)["valid"])
+        for update in ("reuse", "drop", "rewrite"):
+            with self.subTest(update=update):
+                next_draft = deepcopy(moved)
+                if update == "reuse":
+                    next_draft["facts"].append(deepcopy(fact))
+                elif update == "drop":
+                    next_draft.pop("retired_fact_ids")
+                else:
+                    next_draft["retired_fact_ids"][0]["quote_span"] = moved["facts"][0]["quote_span"]
+                self.assertFalse(wf.check_card(record, next_draft, previous_draft=moved)["valid"])
+
+    def test_truncated_claim_cannot_be_explained_by_unrelated_figure_limits(self):
+        record = self.record(claims="1. 一种闭环阀，包括阀体和柔性膜片。\r\n2.")
+        plan = wf.card_reading_plan(record)
+        draft = self.card(record, plan)
+        self.assertTrue(wf.check_card(record, draft)["valid"])
+        for text in (
+            "未见附图", "缺少附图", "未提供附图", "权项齐全但缺少附图", "权项没有残缺，未见附图",
+            "权项未被截断", "权项未截断", "权项没有截断", "权项并未截断", "权项未缺失", "权项无残缺", "权项并非截断",
+            "权项未截断，但权项少见残缺",
+        ):
+            for field in ("note", "impact", "limited_scope", "conclusion_scope"):
+                with self.subTest(text=text, field=field):
+                    modified = deepcopy(draft)
+                    if field == "note":
+                        modified["claim_notes"][-1]["note"] = text
+                    elif field == "conclusion_scope":
+                        modified[field]["limited_or_unconfirmed"] = text
+                    else:
+                        anomaly = next(row for row in modified["anomaly_responses"] if row["code"] == "claims_truncated")
+                        anomaly[field] = text
+                    checked = wf.check_card(record, modified)
+                    self.assertFalse(checked["valid"], checked)
+                    self.assertEqual(checked["reading_coverage"], "incomplete")
+        draft["claim_notes"][-1]["note"] = "权项2仅留项号且未见附图"
+        draft["conclusion_scope"]["limited_or_unconfirmed"] = "权项2无正文且未核附图，仅据已提供权项作答"
+        self.assertTrue(wf.check_card(record, draft)["valid"])
+
+    def test_report_truncated_claim_requires_authorized_review(self):
+        snapshot = self.snapshot()
+        task = snapshot["technical_tasks"][0]
+        record = self.record(claims=task["record"]["claims"] + "\r\n3.")
+        plan = wf.card_reading_plan(record)
+        draft = self.card(record, plan)
+        draft["facts"][0].update(loc="权利要求1", statement="膜片与回流阀隔离",
+                                 **self.entry_quote(record["claims"], "膜片不连接回流阀"))
+        check = wf.check_card(record, draft)
+        self.assertTrue(check["valid"], check)
+        task.update(record=record, record_sha256=record["record_sha256"], draft=draft, card_check=check,
+                    plan=plan, draft_sha256=wf.fingerprint(draft))
+        risk_id = f"RS-{task['task_id']}-verify_empty_claim_stub"
+        risk, = [risk for risk in check["risk_signals"] if risk["code"] == "verify_empty_claim_stub"]
+        self.assertEqual(risk["risk_id"], risk_id)
+        binding = {"task_id": task["task_id"], "record_sha256": task["record_sha256"], "draft_sha256": task["draft_sha256"],
+                   "checked_loc": "权3原位及编号", "outcome": "accepted_with_limit", "limit_note": "仅据已供应的权1和权2"}
+        other_risks = [row["id"] for row in plan["all_defects"]]
+        other_risks.extend(row["risk_id"] for row in check["risk_signals"] if row["risk_id"] != risk_id)
+        entries = [dict(binding, risk_id=key, reviewer_role="self_check") for key in other_risks]
+        body = self.report(snapshot, note=self.local_note(self_checks=len(entries)))
+        missing = wf.verify_batch_report(snapshot=snapshot, report_bytes=body, dispositions=entries)
+        self.assertEqual(missing["exit_code"], 1)
+        self.assertTrue(any(risk_id in issue for issue in missing["blocking_issues"]))
+        self_check = dict(binding, risk_id=risk_id, reviewer_role="self_check")
+        alone = wf.verify_batch_report(snapshot=snapshot, report_bytes=body, dispositions=[*entries, self_check])
+        self.assertIn(f"残缺权项须主控回查或独立复核 [{task['task_id']}/{risk_id}]", alone["blocking_issues"])
+        independent = dict(self_check, reviewer_role="independent_review")
+        reviewed = self.report(snapshot, note=self.local_note(self_checks=len(entries), reviews=1))
+        signed = wf.verify_batch_report(snapshot=snapshot, report_bytes=reviewed, dispositions=[*entries, independent])
+        self.assertTrue(signed["can_issue"], signed)
+
+    def test_effects_require_observation_separate_from_target_or_negation(self):
+        misleading = "在入口压力0.5MPa的条件下，图1标出位置，设定10mm，未做试验。"
+        record = self.record(description=self.record()["description"] + misleading)
+        draft = self.card(record, wf.card_reading_plan(record))
+        for quote, expected in ((self.observation, True), (misleading, False)):
+            with self.subTest(quote=quote):
+                span = self.entry_quote(record["description"], quote)["quote_span"]
+                draft["claimed_effects"] = [{"effect": "出口压降降低", "evidence_level": "test_data",
+                                             "evidence_quote": quote, "evidence_span": span}]
+                self.assertEqual(wf.check_card(record, draft)["valid"], expected)
+
+    def test_effect_observation_cannot_borrow_numbers_or_drop_target_qualifier(self):
+        for sentence, excerpt in (
+            ("在负载下未实测，压降为10kPa仅为目标值。", None),
+            ("在负载下未测试，压降为10kPa。", None),
+            ("在负载下记录到位移，压降为10kPa。", None),
+            ("在负载下实测压降为10kPa仅为目标值。", "在负载下实测压降为10kPa"),
+            ("在负载下实测压降设定为10kPa。", None),
+            ("在负载下，未能实测压降是否达到10kPa。", None),
+            ("在负载下，实测压降应低于10kPa。", None),
+            ("在负载下，实测压降应为10kPa。", None),
+            ("在负载下，实测压降应当满足10kPa。", None),
+            ("在负载下，实测压降为10kPa，尚待确认。", None),
+        ):
+            with self.subTest(sentence=sentence):
+                record = self.record(description=self.record()["description"] + sentence)
+                draft = self.card(record, wf.card_reading_plan(record))
+                self.assertTrue(wf.check_card(record, draft)["valid"])
+                quote = excerpt or sentence
+                draft["claimed_effects"] = [
+                    {"effect": "压降", "evidence_level": "test_data", "evidence_quote": quote,
+                     "evidence_span": self.entry_quote(record["description"], quote)["quote_span"]}
+                ]
+                verdict = wf.check_card(record, draft)
+                self.assertFalse(verdict["valid"])
+                self.assertTrue(any("claimed_effects" in issue for issue in verdict["issues"]))
+
+    def test_report_observation_cannot_issue_without_authorized_evidence_review(self):
+        for level, excerpt in (
+            ("test_data", self.observation),
+            ("simulation", "有限元仿真输入入口压力0.5MPa，计算输出压降42kPa。"),
+        ):
+            with self.subTest(level=level):
+                snapshot = self.snapshot()
+                task = snapshot["technical_tasks"][0]
+                original = task["record"]
+                if level == "simulation":
+                    record = self.record(claims=original["claims"], description=original["description"] + excerpt)
+                    task.update(record=record, record_sha256=record["record_sha256"], plan=wf.card_reading_plan(record))
+                    task["draft"]["record_sha256"] = record["record_sha256"]
+                record = task["record"]
+                card = task["draft"]
+                card["claimed_effects"] = [
+                    {"effect": "出口压降降低", "evidence_level": level, "evidence_quote": excerpt,
+                     "evidence_span": self.entry_quote(record["description"], excerpt)["quote_span"]}
+                ]
+                card_check = wf.check_card(record, card)
+                self.assertTrue(card_check["valid"], card_check)
+                task.update(card_check=card_check, draft_sha256=wf.fingerprint(card))
+                risk, = card_check["risk_signals"]
+                self.assertEqual(risk["code"], "verify_evidence_claim")
+                report = self.report(snapshot)
+                none = wf.verify_batch_report(snapshot=snapshot, report_bytes=report)
+                self.assertFalse(none["can_issue"])
+                self.assertTrue(any(risk["risk_id"] in issue for issue in none["blocking_issues"]))
+                disposition = {"task_id": task["task_id"], "risk_id": risk["risk_id"],
+                               "record_sha256": task["record_sha256"], "draft_sha256": task["draft_sha256"],
+                               "checked_loc": "说明书 S_IMPL#2", "outcome": "resolved", "limit_note": ""}
+                alone = wf.verify_batch_report(snapshot=snapshot, report_bytes=report,
+                                               dispositions=[dict(disposition, reviewer_role="self_check")])
+                self.assertIn("须主控回查", " ".join(alone["blocking_issues"]))
+                review_note = ("本地逐件精读 2 件。\n图件未核，无宿主隔离凭证。\n"
+                               "自查 0，主控回查 1，独立复核 0。\nformal_ready: false")
+                reviewed = wf.verify_batch_report(snapshot=snapshot, report_bytes=self.report(snapshot, note=review_note),
+                                                  dispositions=[dict(disposition, reviewer_role="coordinator_backcheck")])
+                self.assertTrue(reviewed["can_issue"], reviewed)
+
+    def test_clone_and_dispositions_use_both_source_and_current_bindings(self):
+        first = self.record(task_id="p-hk99000101a", claims="1. 一种节流阀，包括膜片与簧座并连接储液腔。",
+                            description="膜片的预紧载荷推动节流滑块沿阀孔滑移，出口的压力脉冲由旁通支路释放。"
+                                        "复位弹簧布置在封闭回流腔旁，导流板约束波形以抑制低频振荡。")
+        second = self.record(task_id="p-cn99000102a", publication="CN99000102A",
+                             claims="1. 一种折纸机械，具有曲面送料爪与定向齿轮组合。",
+                             description="纸张沿输料导轨推进，横梁上的定位销在折痕处锁止并旋转角度。"
+                                         "机械摆臂牵引拉索后滑动，压边块使层叠纸页整齐收束。")
+        cards = {rec["task_id"]: self.card(rec, wf.card_reading_plan(rec)) for rec in (first, second)}
+        records = {rec["task_id"]: rec for rec in (first, second)}
+        a, b = first["task_id"], second["task_id"]
+        cards[b] = deepcopy(cards[a])
+        risks = wf.cross_card_clone_risks(records, cards)
+        self.assertEqual(len(risks), 1)
+        self.assertEqual(risks[0]["code"], "card_clone_suspect")
+        self.assertEqual(wf.cross_card_clone_risks(dict.fromkeys(records, first), cards), [])
+        self.assertEqual(wf.cross_card_clone_risks(records, {key: {"problem": "折纸"} for key in cards}), [])
+        expected = [*risks, {"task_id": a, "risk_id": "RS-extra"}]
+        tasks = {task_id: {"record_sha256": record["record_sha256"], "draft_sha256": wf.fingerprint(cards[task_id])}
+                 for task_id, record in records.items()}
+        dispositions = [
+            {"task_id": task_id, "risk_id": risk_id, **tasks[task_id], "reviewer_role": role,
+             "checked_loc": "说明书 S_BODY#1", "outcome": "resolved", "limit_note": ""}
+            for task_id, risk_id, role in ((a, risks[0]["risk_id"], "self_check"),
+                                           (b, risks[0]["risk_id"], "coordinator_backcheck"),
+                                           (a, "RS-extra", "independent_review"))
+        ]
+        def validate(entries):
+            return wf.validate_dispositions(entries, tasks_by_id=tasks, records_by_id=records,
+                                            drafts_by_id=cards, expected_risks=expected)
+        good = validate(dispositions)
+        self.assertTrue(good["valid"], good)
+        self.assertEqual(good["role_counts"], dict.fromkeys(wf.DISPOSITION_ROLES, 1))
+        self.assertFalse(validate(dispositions[:1])["valid"])
+        self.assertFalse(validate([*dispositions, dispositions[0]])["valid"])
+        bad = [*dispositions[:2], dict(dispositions[2], outcome="unresolved")]
+        self.assertEqual(validate(bad)["unresolved_risk_ids"], ["RS-extra"])
+        tasks[b]["draft_sha256"] = "f" * 64
+        self.assertEqual(validate(dispositions)["expired_risk_ids"], [risks[0]["risk_id"]])
+
+    def snapshot(self, *, identity_header=False):
+        first = self.record(
+            claims="1. 一种闭环阀，包括阀体和柔性膜片，膜片不连接回流阀。\r\n"
+                   "2. 一种备用闭环阀，包括阀芯，只连接旁通孔。",
+        )
+        second = self.record(publication="CN99000102A", task_id="p-cn99000102a", claims=first["claims"])
+        if identity_header:
+            description = "(10) CN99000101A\r\n本说明书记载旁通孔的工作过程。\r\n" + first["description"]
+            first = self.record(claims=first["claims"], description=description)
+            defects, identities = mt.detect_card_record_defects(first)
+            first = self.record(claims=first["claims"], description=description, source_defects=defects,
+                                identity_facts=identities)
+        tasks = []
+        for seq, record in enumerate((first, second), 1):
+            plan = wf.card_reading_plan(record)
+            card = self.card(record, plan)
+            for section in card["section_notes"]:
+                if section["section_id"] == "S_IMPL#1":
+                    section["summary"] = "导流槽由涡旋座约束"
+                elif section["section_id"] == "S_IMPL#2":
+                    section["summary"] = "入口压力保持时出口压降随阀体状态改变"
+            card["embodiments_and_tail"]["summary"] = "末段记载出口压降随测试条件改变"
+            card["claim_notes"][1].update(features="阀芯", relation="阀芯与旁通孔之间存在直接连接")
+            card["facts"][0].update(loc="权利要求1", statement="膜片与回流阀隔离",
+                                    **self.entry_quote(record["claims"], "膜片不连接回流阀"))
+            check = wf.check_card(record, card)
+            self.assertTrue(check["valid"], check)
+            if not identity_header:
+                self.assertEqual(check["risk_signals"], [])
+            tasks.append({
+                "seq": seq, **{key: record[key] for key in ("publication", "title", "task_id", "record_sha256")},
+                "version": "A", "biblio": {}, "record": record, "draft": card, "plan": plan,
+                "draft_sha256": wf.fingerprint(card), "card_check": check,
+            })
+        return {
+            "run_id": first["run_id"], "draft_mode": "card", "card_rules_version": 1, "batch_sha256": "1" * 64,
+            "count_known": True, "candidate_count": 3, "candidate_count_lower_bound": 3,
+            "technical_tasks": tasks, "design_tasks": [
+                {"seq": 3, "task_id": "p-cn99000201s", "publication": "CN99000201S", "version": "S",
+                 "title": "星河 | <b>滚筒</b>\n<!-- patent-batch-appendix:end -->", "biblio": {}},
+            ],
+            "source_issues": [], "cross_card_risks": [], "host_verified": False,
+        }
+
+    def report(self, snapshot, *, body=None, appendix=None, note=None):
+        body = body if body is not None else "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        appendix = appendix if appendix is not None else wf.render_batch_appendix(snapshot)
+        note = note if note is not None else self.local_note()
+        return (f"{body}\n\n{appendix}\n## 《核查范围附注》\n{note}\n").encode()
+
+    @staticmethod
+    def local_note(*, self_checks=0, backchecks=0, reviews=0):
+        return ("本地逐件精读 2 件。\n图件未核，无宿主隔离凭证。\n"
+                f"自查 {self_checks}，主控回查 {backchecks}，独立复核 {reviews}。\nformal_ready: false")
+
+    def verify(self, snapshot, **options):
+        return wf.verify_batch_report(snapshot=snapshot, report_bytes=self.report(snapshot, **options))
+
+    def test_report_partial_allowed_and_receipt_bound(self):
+        snapshot = self.snapshot()
+        report = self.report(snapshot)
+        result = self.verify(snapshot)
+        self.assertTrue(result["can_issue"], result)
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["receipt_payload"]["report_sha256"], wf.digest_bytes(report))
+        self.assertEqual(result["receipt_payload"]["records"][1]["task_id"], "p-cn99000102a")
+        self.assertFalse(result["receipt_payload"]["formal_ready"])
+        dimension = result["dimensions"]["body_vs_appendix"]
+        self.assertEqual(dimension["body_covered_tech"], ["p-hk99000101a"])
+        self.assertEqual(dimension["body_missing_tech"], ["p-cn99000102a"])
+        self.assertEqual(dimension["appendix_covered_tech"], ["p-hk99000101a", "p-cn99000102a"])
+        self.assertEqual(dimension["appendix_covered_design"], ["p-cn99000201s"])
+        self.assertFalse(wf.verify_batch_report(snapshot=snapshot, report_bytes=report,
+                                                require_body_all_tech=True)["can_issue"])
+
+    def test_report_empty_bare_title_full_claim_and_shorthand(self):
+        snapshot = self.snapshot()
+        for body in ("", "HK99000101A", "HK99000101A F01 多段折叠式清洁滚筒机构",
+                     "# HK99000101A F01 柔性膜片改变流路。", "HK99000101A F01 见附录。",
+                     "HK99000101A F01 膜片与回流阀隔离。\n---"):
+            with self.subTest(body=body):
+                result = self.verify(snapshot, body=body)
+                self.assertIn("no_substantive_body_coverage", result["blocking_issues"])
+        for claim in ("正文全覆盖（含附录）", "2/2"):
+            good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+            self.assertIn("false_body_full_coverage", self.verify(snapshot, body=good + "\n\n" + claim)["blocking_issues"])
+        short = self.verify(snapshot, body="CN99000101A/102A F01 膜片与回流阀隔离。")
+        dimension = short["dimensions"]["body_vs_appendix"]
+        self.assertEqual(dimension["body_covered_tech"], [])
+        self.assertTrue(dimension["shorthand_diagnostics"])
+        self.assertFalse(short["can_issue"])
+
+    def test_report_boundaries_hidden_numbers_and_escaped_appendix(self):
+        snapshot = self.snapshot()
+        appendix = wf.render_batch_appendix(snapshot)
+        self.assertIn("&#124;", appendix)
+        self.assertIn("&lt;b&gt;", appendix)
+        self.assertEqual(appendix.count("<!-- patent-batch-appendix:end -->"), 1)
+        self.assertIn("&#10;", appendix)
+        lines = appendix.splitlines(keepends=True)
+        for altered in (lines[-1] + "".join(lines[1:-1]) + lines[0], appendix * 2, "".join(lines[:-1])):
+            with self.subTest(altered=altered):
+                self.assertEqual(self.verify(snapshot, appendix=altered)["exit_code"], 2)
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for hidden in ("<!-- CN99000102A -->", "```\nCN99000102A\n```",
+                       "[链接](https://example.invalid/CN99000102A)",
+                       "[链接](https://example.invalid/(page)/CN99000102A)"):
+            self.assertIn("hidden_publication", self.verify(snapshot, body=good + "\n\n" + hidden)["blocking_issues"])
+        with self.subTest(open_fence=True):
+            self.assertFalse(self.verify(snapshot, body=good + "\n\n```")["can_issue"])
+
+    def test_report_full_coverage_scans_normalized_visible_assertions(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for claim in ("正文全覆盖", "正文**全**覆盖", "正文__全__覆盖", "正文：100%", "正文:100%", "正文覆盖：100%",
+                      "正文覆盖率 １００％（１９１／１９１）", "100%覆盖", "＇191/191＇", "200/200"):
+            with self.subTest(claim=claim):
+                verdict = self.verify(snapshot, body=good + "\n\n" + claim)
+                self.assertIn("false_body_full_coverage", verdict["blocking_issues"])
+        for qualifier in ("非正文**全**覆盖", "未实现正文全覆盖", "未实现正文覆盖率100%（191/191）",
+                          "非正文：100%", "未实现正文覆盖：100%"):
+            with self.subTest(qualifier=qualifier):
+                verdict = self.verify(snapshot, body=good + "\n\n" + qualifier)
+                self.assertTrue(verdict["can_issue"], verdict)
+
+    def test_report_rejects_unsupported_markdown_in_body_and_scope_note(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        other = "CN99000102A F01 膜片与回流阀隔离。"
+        examples = (
+            "<!--注-->", "-->", "<div\nhidden>普通说明</div>", "    - " + other, "\t普通说明",
+            f">     - {other}", other + "\n===", other + "\n---",
+            other + "\n继续说明阀芯\n===", f"> {other}\n> 继续说明阀芯\n> ---",
+        )
+        for addition in examples:
+            with self.subTest(addition=addition):
+                verdict = self.verify(snapshot, body=good + "\n\n" + addition)
+                self.assertEqual(verdict["exit_code"], 1, verdict)
+                self.assertIn("unsupported_markdown_structure", verdict["blocking_issues"])
+                self.assertEqual(verdict["dimensions"]["body_vs_appendix"]["body_covered_tech"], ["p-hk99000101a"])
+        for line in ("    主控回查 0。", "主控<!--注-->回查 0。", "<div\n隐藏>主控回查 0。"):
+            with self.subTest(line=line):
+                note = "本地逐件精读 2 件。\n图件未核，无宿主隔离凭证。\n自查 0，独立复核 0。\nformal_ready: false\n" + line
+                result = self.verify(snapshot, note=note)
+                self.assertEqual(result["exit_code"], 1)
+                self.assertIn("unsupported_markdown_structure", result["blocking_issues"])
+        valid = self.verify(snapshot, body=good + "\n\n---\n\n| 指标 |\n| --- |\n| 流量 |")
+        self.assertTrue(valid["can_issue"], valid)
+
+    def test_report_rejects_code_inside_lists_and_pipe_prefixed_setext(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        other = "CN99000102A F01 膜片与回流阀隔离。"
+        for line in ("-     " + other, "*     " + other, "+     " + other, "1.     " + other,
+                     "> -     " + other, "| " + other + "\n===", "| " + other + "\n---",
+                     "| 指标 |\n| ---\\\\|\n| " + other + " |\n===",
+                     "| 指标 |\n> | --- |\n| " + other + " |\n==="):
+            with self.subTest(line=line):
+                verdict = self.verify(snapshot, body=good + "\n\n" + line)
+                self.assertEqual(verdict["exit_code"], 1, verdict)
+                self.assertIn("unsupported_markdown_structure", verdict["blocking_issues"])
+                self.assertEqual(verdict["dimensions"]["body_vs_appendix"]["body_covered_tech"], ["p-hk99000101a"])
+        for table in ("| 指标 |\n| --- |\n| 流量 |", "指标 | 工况\n--- | :---:\n流量 | 恒压",
+                      "| 指标 |\n| --- |\n流量", "- | 指标 |\n  | --- |\n  | 流量 |"):
+            with self.subTest(table=table):
+                verdict = self.verify(snapshot, body=good + "\n\n" + table + "\n===")
+                self.assertTrue(verdict["can_issue"], verdict)
+
+    def test_report_rejects_html_entities_and_unicode_format_chars_in_body_and_note(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for separator in ("&#8203;", "&#x200b;", "&zwj;", "&zwnj;", "&nbsp;", "\u200b", "\u200f", "\u2060", "\ufeff"):
+            for in_note in (False, True):
+                with self.subTest(separator=separator, in_note=in_note):
+                    assertion = f"已完成独立{separator}盲核"
+                    result = (self.verify(snapshot, note=self.local_note() + "\n" + assertion) if in_note
+                              else self.verify(snapshot, body=good + "\n\n" + assertion))
+                    self.assertEqual(result["exit_code"], 1, result)
+                    self.assertIn("unsupported_markdown_structure", result["blocking_issues"])
+                    self.assertIn("false_verification_claim", result["blocking_issues"])
+        for entity in ("&#65;", "&#x41;", "&amp;"):
+            result = self.verify(snapshot, body=good + "\n\n附记 " + entity)
+            self.assertIn("unsupported_markdown_structure", result["blocking_issues"])
+
+    def test_report_scope_note_must_affirm_local_only_status(self):
+        snapshot = self.snapshot()
+        note = self.local_note().rsplit("\n", 1)[0]
+        for body in (None, "HK99000101A F01 膜片与回流阀隔离。\n\nformal_ready: false"):
+            result = self.verify(snapshot, body=body, note=note)
+            self.assertEqual(result["exit_code"], 1, result)
+            self.assertIn("missing_formal_ready_false", result["blocking_issues"])
+        result = self.verify(snapshot, note=note + "\n非 formal_ready: false")
+        self.assertIn("missing_formal_ready_false", result["blocking_issues"])
+        self.assertTrue(self.verify(snapshot, note=note + "\nformal_ready=false")["can_issue"])
+
+    def test_report_audits_visible_headings_without_awarding_coverage(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for heading, issue in (
+            ("## HK99000101A 权利要求99", "unknown_claim_reference [p-hk99000101a/权利要求99]"),
+            ("> ### CN99000102A F99", "unknown_fact_id [p-cn99000102a/F99]"),
+            ("## 正文：100%", "false_body_full_coverage"),
+            ("## 已通过宿主正式验收", "false_verification_claim"),
+        ):
+            with self.subTest(heading=heading):
+                result = self.verify(snapshot, body=good + "\n\n" + heading)
+                self.assertIn(issue, result["blocking_issues"])
+        result = self.verify(snapshot, body=good + "\n\n## CN99000102A 权1 膜片与回流阀隔离。")
+        self.assertTrue(result["can_issue"], result)
+        self.assertEqual(result["dimensions"]["claims_and_quotes"]["checked_claim_refs"], 1)
+        self.assertEqual(result["dimensions"]["body_vs_appendix"]["body_covered_tech"], ["p-hk99000101a"])
+
+    def test_report_checks_every_coordinated_claim_in_headings_and_body(self):
+        snapshot = self.snapshot()
+        analysis = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for heading in ("", "## "):
+            for citation, invalid in (
+                ("权利要求1与99的区别", "权利要求1与99"),
+                ("权利要求1与99", "权利要求1与99"),
+                ("权1以及99", "权1以及99"),
+                ("权1、2与99", "权1、2与99"),
+                ("权利要求1与2", ""),
+                ("权1与2", ""),
+                ("权1以及2", ""),
+            ):
+                with self.subTest(heading=bool(heading), citation=citation):
+                    result = self.verify(snapshot, body=f"{heading}HK99000101A {citation}\n\n{analysis}")
+                    self.assertEqual(result["can_issue"], not invalid, result)
+                    self.assertEqual(result["exit_code"], int(bool(invalid)), result)
+                    if invalid:
+                        issue = f"unknown_claim_reference [p-hk99000101a/{invalid}]"
+                        self.assertIn(issue, result["blocking_issues"])
+                    else:
+                        self.assertEqual(result["dimensions"]["claims_and_quotes"]["checked_claim_refs"], 2)
+
+    def test_report_projects_split_words_for_assertions_but_never_accepts_comments(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        variants = (
+            ("正文全覆<!--注-->盖", "false_body_full_coverage", True),
+            ("正文全覆<!--\n跨行注释\n-->盖", "false_body_full_coverage", True),
+            ("已通过宿主<!--注-->正式验收", "false_verification_claim", True),
+            ("~~正 文全\n覆盖~~", "false_body_full_coverage", False),
+            ("已完成独立 盲核", "false_verification_claim", False),
+            ("已通过 宿主\n正式验收", "false_verification_claim", False),
+            ("100%", "false_body_full_coverage", False),
+        )
+        for assertion, issue, has_comment in variants:
+            with self.subTest(assertion=assertion):
+                verdict = self.verify(snapshot, body=good + "\n\n" + assertion)
+                self.assertEqual(verdict["exit_code"], 1)
+                self.assertIn(issue, verdict["blocking_issues"])
+                self.assertEqual("unsupported_markdown_structure" in verdict["blocking_issues"], has_comment)
+        result = self.verify(snapshot, body="HK99000101A 权利<!--注-->要求99 膜片与回流阀隔离。")
+        self.assertIn("unsupported_markdown_structure", result["blocking_issues"])
+        self.assertTrue(any(issue.startswith("unknown_claim_reference") for issue in result["blocking_issues"]))
+
+    def test_report_rejects_machine_verified_claim_in_body_or_note(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        note = self.local_note()
+        for assertion in ("formal_ready: true", "formal_ready=true", "`host_verified： true`",
+                          "_formal_ready_: true", "__formal_ready__: true", "*formal_ready*: true"):
+            with self.subTest(assertion=assertion):
+                self.assertIn("false_verification_claim", self.verify(
+                    snapshot, body=good + "\n\n" + assertion,
+                )["blocking_issues"])
+                self.assertIn("false_verification_claim", self.verify(
+                    snapshot, note=note + "\n" + assertion,
+                )["blocking_issues"])
+        for qualifier in ("非 formal_ready: true", "formal_ready: false", "未通过 宿主\n正式验收",
+                          "非独立 盲核", "未实现 正文全覆盖"):
+            with self.subTest(qualifier=qualifier):
+                result = self.verify(snapshot, body=good + "\n\n" + qualifier)
+                self.assertTrue(result["can_issue"], result)
+
+    def test_report_hidden_and_nested_heading_text_earns_no_credit(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        other = "CN99000102A F01 膜片与回流阀隔离。"
+        for container in ("> # {}", ">> ## {}", "> - ### {}", "- ## {}", "> {}\n> ---"):
+            with self.subTest(container=container):
+                verdict = self.verify(snapshot, body=good + "\n\n" + container.format(other))
+                self.assertEqual(verdict["dimensions"]["body_vs_appendix"]["body_covered_tech"], ["p-hk99000101a"])
+        for container in ("<div hidden>\n{}\n</div>", "<div\n style='display:none'><span>\n{}",
+                          "<div><div hidden>\n{}\n</div>"):
+            with self.subTest(container=container):
+                verdict = self.verify(snapshot, body=good + "\n\n" + container.format(other))
+                self.assertIn("unsupported_body_markup", verdict["blocking_issues"])
+                self.assertEqual(verdict["dimensions"]["body_vs_appendix"]["body_covered_tech"], ["p-hk99000101a"])
+        hidden = self.verify(snapshot, body=good + "\n\n<!--\n> ```\n" + other + "\n-->")
+        self.assertIn("hidden_publication", hidden["blocking_issues"])
+        self.assertNotIn("unsupported_body_markup", hidden["blocking_issues"])
+
+    def test_report_rejects_preceding_unbound_or_ambiguous_references(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for reference, code in (
+            ("权利要求1", "unbound_claim_reference"), ("权2", "unbound_claim_reference"),
+            ("“膜片不连接回流阀”", "unbound_quote"),
+        ):
+            with self.subTest(reference=reference):
+                verdict = self.verify(snapshot, body=f"{reference}，{good}")
+                self.assertIn(code, verdict["blocking_issues"])
+        ambiguous = self.verify(snapshot, body=good + "\n\nHK99000101A、CN99000102A 权1 膜片与回流阀隔离。")
+        self.assertIn("ambiguous_claim_reference", ambiguous["blocking_issues"])
+
+    def test_report_host_claims_scan_visible_emphasis_and_negation(self):
+        snapshot = self.snapshot()
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for assertion in ("已通过**宿主正式验收**", "已完成__独立盲核__", "已完成_独立盲核_"):
+            with self.subTest(assertion=assertion):
+                verdict = self.verify(snapshot, body=good + "\n\n" + assertion)
+                self.assertIn("false_verification_claim", verdict["blocking_issues"])
+        for statement in ("未通过**宿主正式验收**", "非__独立盲核__"):
+            with self.subTest(statement=statement):
+                verdict = self.verify(snapshot, body=good + "\n\n" + statement)
+                self.assertTrue(verdict["can_issue"], verdict)
+        hidden = self.verify(snapshot, body=good + "\n\n<!-- 已完成独立盲核 -->")
+        self.assertIn("unsupported_markdown_structure", hidden["blocking_issues"])
+        self.assertNotIn("false_verification_claim", hidden["blocking_issues"])
+
+    def test_report_checks_explicit_identity_pairs_against_original_direction(self):
+        snapshot = self.snapshot(identity_header=True)
+        dispositions = []
+        for task in snapshot["technical_tasks"]:
+            risks = [risk["risk_id"] for risk in task["card_check"]["risk_signals"]]
+            risks.extend(defect["id"] for defect in task["plan"]["all_defects"])
+            for risk in risks:
+                dispositions.append(
+                    {"task_id": task["task_id"], "risk_id": risk, "record_sha256": task["record_sha256"],
+                     "draft_sha256": task["draft_sha256"], "reviewer_role": "self_check",
+                     "checked_loc": "说明书 S_IMPL#2", "outcome": "resolved", "limit_note": ""}
+                )
+        note = self.local_note(self_checks=len(dispositions))
+        good = "HK99000101A F01 膜片与回流阀隔离以避免支路反向连通。"
+        for description, expected in (
+            ("表内公开号为 HK99000101A，说明书内嵌公开号为 CN99000101A。", True),
+            ("内嵌公开号为 CN99000101A，表内公开号为 HK99000101A。", True),
+            ("**表格公开号**为：（HK99000101A），**内嵌号**是＝ CN99000101A。", True),
+            ("表内公开号为 CN99000101A，说明书内嵌公开号为 HK99000101A。", False),
+            ("表内公开号为：CN99000101A，内嵌公开号为：HK99000101A。", False),
+            ("## 表内公开号为CN99000101A，内嵌公开号为HK99000101A", False),
+            ("表内公开号为 CN99000102A，说明书内嵌公开号为 CN99000101A。", False),
+        ):
+            with self.subTest(description=description):
+                report = self.report(snapshot, body=good + "\n\n" + description, note=note)
+                verified = wf.verify_batch_report(snapshot=snapshot, report_bytes=report, dispositions=dispositions)
+                self.assertEqual(verified["can_issue"], expected, verified)
+                self.assertEqual("identity_direction_mismatch" in verified["blocking_issues"], not expected)
+        for description in ("表内公开号 CN99000101A 或 HK99000101A，内嵌号 HK99000101A。",
+                            "表内与正文提到 CN99000101A 和 HK99000101A。", "HK99000101A 的内嵌公开号另见资料。",
+                            "表内和内嵌公开号如下。CN99000101A、HK99000101A",
+                            "表内与内嵌公开号按顺序列出。\nCN99000101A、HK99000101A",
+                            "> 表内和内嵌公开号如下。\n> CN99000101A、HK99000101A"):
+            with self.subTest(description=description):
+                report = self.report(snapshot, body=good + "\n\n" + description, note=note)
+                verified = wf.verify_batch_report(snapshot=snapshot, report_bytes=report, dispositions=dispositions)
+                self.assertIn("ambiguous_identity_direction", verified["blocking_issues"])
+        report = self.report(snapshot, body=good + "\n\nHK99000101A 的正文身份见附录 ID01。", note=note)
+        result = wf.verify_batch_report(snapshot=snapshot, report_bytes=report, dispositions=dispositions)
+        self.assertTrue(result["can_issue"], result)
+        explicit = "表内和内嵌公开号如下。表内公开号 HK99000101A，内嵌公开号 CN99000101A。"
+        result = wf.verify_batch_report(snapshot=snapshot, report_bytes=self.report(snapshot, body=good + "\n\n" + explicit,
+                                                                                    note=note),
+                                        dispositions=dispositions)
+        self.assertTrue(result["can_issue"], result)
+
+    def test_report_actual_claims_and_short_quotes(self):
+        snapshot = self.snapshot()
+        body = "HK99000101A 权利要求1至2 膜片与回流阀隔离。"
+        self.assertEqual(self.verify(snapshot, body=body)["dimensions"]["claims_and_quotes"]["checked_claim_refs"], 2)
+        body = "HK99000101A F01 “膜片 不连接回流阀”，膜片与回流阀隔离。"
+        expected = self.verify(snapshot, body=body)
+        self.assertTrue(expected["can_issue"], expected)
+        self.assertEqual(expected["dimensions"]["claims_and_quotes"]["checked_quotes"], 1)
+        body = "HK99000101A 权1 “柔性膜片，膜片不连接回流阀”，膜片与回流阀隔离。"
+        expected = self.verify(snapshot, body=body)
+        self.assertTrue(expected["can_issue"], expected)
+        self.assertEqual(expected["dimensions"]["claims_and_quotes"]["checked_quotes"], 1)
+        for ref in ("权利要求1至3", "权利要求1或3"):
+            result = self.verify(snapshot, body=f"HK99000101A {ref} 膜片与回流阀隔离。")
+            self.assertFalse(result["dimensions"]["claims_and_quotes"]["passed"])
+        for locator, quote in (("F01", "连接回流阀"), ("权利要求1", "连接回流阀"),
+                               ("权利要求1至2", "膜片不连接回流阀只连接旁通孔")):
+            result = self.verify(snapshot, body=f"HK99000101A {locator} “{quote}”，膜片与回流阀隔离。")
+            self.assertFalse(result["dimensions"]["claims_and_quotes"]["passed"], result)
+        task = snapshot["technical_tasks"][0]
+        task["record"] = self.record(claims=task["record"]["claims"].replace("\r\n2.", "\r\n3."))
+        task["plan"] = wf.card_reading_plan(task["record"])
+        self.assertIn("unknown_claim_reference [p-hk99000101a/权利要求1至3]", self.verify(
+            snapshot, body="HK99000101A 权利要求1至3 膜片与回流阀隔离。",
+        )["blocking_issues"])
+
+    def test_report_identity_row_footnote_and_unmapped_group(self):
+        snapshot = self.snapshot()
+        task = snapshot["technical_tasks"][0]
+        task["plan"]["identity_facts"] = [self.identity()]
+        task["draft"]["identity_notes"] = self.card(task["record"], task["plan"])["identity_notes"]
+        task["draft_sha256"] = wf.fingerprint(task["draft"])
+        appendix = wf.render_batch_appendix(snapshot)
+        self.assertTrue(self.verify(snapshot)["can_issue"])
+        tampered = appendix.replace("ID01 | HK99000101A | A | CN99000101A",
+                                    "ID01 | CN99000101A | A | HK99000101A")
+        self.assertNotEqual(tampered, appendix)
+        self.assertIn("appendix_mismatch", self.verify(snapshot, appendix=tampered)["blocking_issues"])
+        note = ("本地逐件实读 2 件。\n图件未核，无宿主隔离凭证，未通过宿主验收。\n"
+                "自查 0，主控回查 0，盲核 0。\nformal_ready: false\n")
+        self.assertTrue(self.verify(snapshot, note=note)["can_issue"])
+        self.assertIn("false_verification_claim", self.verify(snapshot, note=note + "已完成独立盲核。")["blocking_issues"])
+        self.assertIn("false_verification_claim", self.verify(snapshot, note=note + "已独立盲核。")["blocking_issues"])
+        snapshot["source_issues"] = [{"path": "source.xlsx", "sheet": "未知", "row": 0,
+                                      "code": "invalid_source_row", "detail": "未映射"}]
+        result = self.verify(snapshot)
+        stats = result["dimensions"]["denominator"]["stats"]
+        self.assertEqual(stats["candidate_count"], 3)
+        self.assertEqual(stats["source_error_row_count"], 0)
+        self.assertEqual(stats["unmapped_group_count"], 1)
+        self.assertFalse(result["can_issue"])
+        snapshot["sources_verified"] = False
+        self.assertEqual(self.verify(snapshot)["exit_code"], 2)
 
 
 if __name__ == "__main__":

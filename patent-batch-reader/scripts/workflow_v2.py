@@ -1,15 +1,20 @@
 """Versioned research records, dependency impact and immutable checkpoints."""
-from collections import Counter, defaultdict, deque
-from copy import deepcopy
-from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import tempfile
 import unicodedata
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable
+from copy import deepcopy
+from datetime import datetime, timezone
+from html import escape, unescape
+from itertools import combinations, pairwise
+from pathlib import Path
+from typing import NamedTuple
 
 DIMENSIONS = {
     "text": {"unknown", "pending", "partial", "complete"},
@@ -21,6 +26,16 @@ DIMENSIONS = {
 NOTE = "检查记录与版本一致性，不证明实际阅读、图像核验或语义正确。"
 REVIEW_MODES = ("economy", "standard", "strict")
 REVIEW_PLAN_VERSION = 1
+CARD_RULES_VERSION = 1
+CARD_EVIDENCE_LEVELS = ("test_data", "simulation", "worked_example", "mechanism_stated", "bare_claim", "none_disclosed")
+CARD_IDENTITY_RELATIONS = ("same_family_embedded_cn", "divisional_notice", "date_conflict", "unknown")
+DISPOSITION_ROLES = ("self_check", "coordinator_backcheck", "independent_review")
+DISPOSITION_OUTCOMES = ("resolved", "accepted_with_limit", "unresolved")
+DEFECT_CODES = (
+    "description_truncated", "claims_truncated", "empty_table_placeholder", "foreign_english_tail",
+    "identity_conflict", "claim_parse_issue", "claim_reference_pending", "claim_duplicate_number",
+    "claim_unknown_kind", "empty_text",
+)
 
 
 def digest_bytes(raw):
@@ -264,7 +279,8 @@ def init_manifest(paths, output, question=None, scope=None, instructions_version
     return {"kind": "manifest_initialized", "output": str(output), "records": len(records), "issues": [], "notices": notices}
 
 
-def write_new(path, raw):
+def write_new(path: Path | str, raw: bytes, *, sync: bool = True,
+              before_publish: Callable[[tuple[int, int]], None] | None = None) -> None:
     """Publish a complete new file; refuse overwrites, including racing writers."""
     path = ensure_outside_skill_dir(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,8 +289,12 @@ def write_new(path, raw):
         with os.fdopen(fd, "wb") as stream:
             stream.write(raw)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                os.fsync(stream.fileno())
+            staged = os.fstat(stream.fileno()) if before_publish is not None else None
         ensure_outside_skill_dir(path)
+        if before_publish is not None and staged is not None:
+            before_publish((staged.st_dev, staged.st_ino))
         # Windows rename refuses an existing target; POSIX rename would replace it.
         if os.name == "nt":
             os.rename(temporary, path)
@@ -282,6 +302,27 @@ def write_new(path, raw):
             os.link(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def sync_directory(path: Path) -> None:
+    """Sync directory metadata where POSIX and the filesystem support it."""
+    if os.name != "posix":
+        return
+    unsupported = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
+    finally:
+        os.close(fd)
 
 
 def resolve(base, value):
@@ -1519,3 +1560,1852 @@ def check_reading(record: object, draft: object = None) -> dict:
     text_complete = bool(usable and not issues and not missing_claims and not missing_sections)
     return {"text_complete": text_complete, "issues": issues, "missing_claims": missing_claims,
             "missing_sections": missing_sections, "next_entry": next_entry, "figures": "pending"}
+
+
+_CARD_HEADING_GROUPS = {
+    "FIELD": ("field", r"技术领域|technical field|field of (?:the )?invention"),
+    "BG": ("background", r"背景技术|现有技术|background(?: of (?:the )?invention)?"),
+    "SUMMARY": ("summary", r"发明内容|实用新型内容|发明概要|summary(?: of (?:the )?invention)?"),
+    "DRAWINGS": ("drawings", r"附图说明|brief description of (?:the )?drawings"),
+    "IMPL": (
+        "implementation",
+        (r"具体实施方式|具体实施例|实施方式|实施例(?:[ \t]*[0-9０-９一二三四五六七八九十]+)?"
+         r"|detailed description(?: of (?:the )?(?:preferred )?embodiments?)?|embodiment\s+[0-9]+"),
+    ),
+}
+_CARD_HEADING = re.compile(
+    r"(?:\A|(?<=[\r\n。！？；.!?]))[ \t\u3000]*(?:\[[0-9０-９]{1,8}\][ \t\u3000]*)?"
+    r"(?:" + "|".join(f"(?P<{key}>{value[1]})" for key, value in _CARD_HEADING_GROUPS.items()) + r")"
+    r"(?=[：:\s]|本(?:发明|实用新型|申请|实施例)|如图|现有|\Z)[ \t\u3000]*[：:]?",
+    re.IGNORECASE,
+)
+_EMPTY_CARD_TEXT = re.compile(
+    r"(?:(?:发明|实用新型|专利)?说明书(?:正文)?|(?:发明|专利)?名称|权利要求书?|"
+    r"无|空|暂缺|空白|暂无|无内容|无数据|未提供|不适用|截断|缺失|占位(?:符)?|"
+    r"n/?a|null|none|nil|todo|tbd|description|claims|placeholder|[-—.。/…/]+)",
+    re.IGNORECASE,
+)
+_UNNUMBERED_CLAIM = re.compile(r"(?m)^[^\S\r\n]*(?=\S)")
+_FINAL_CLAIM_STUB = re.compile(r"(?m)(?:^|(?<=[。！？]))[ \t]*(?:权利要求[ \t]*)?"
+                               r"\(?[ \t]*[0-9]{1,12}[\s.、:()，,；;。！？!?…\[\]【】—-]*\Z")
+_STUB_LOSS = re.compile(
+    r"残缺|截断|不完整|悬空|缺文|"
+    r"(?:缺少|缺失|未见|未提供|未给出?|没有|无)(?:该项|该权项|该权利要求|末项|末尾权项|权项|权利要求|实质|必要|的)*"
+    r"(?:正文|文字|内容|限定)|仅(?:有|留|剩|存|保留)(?:该项|本项|权项|权利要求|原位|其)?(?:项号|编号|号码)",
+)
+_STUB_FIGURE_LIMIT = re.compile(
+    r"(?:未(?:见|核(?:验|查|对)?|提供|取得)|缺少|无|没有)(?:相关|必要|该|本件|的)*(?:附图|图件|图像)|"
+    r"(?:附图|图件|图像)(?:的?(?:显示|资料|内容))?(?:仍|尚)?(?:缺失|残缺|不完整|待核|未核(?:验|查|对)?|未提供)",
+)
+_STUB_DOUBT = re.compile(r"是否|能否|并非|未发生|没有残缺|无残缺|(?:正文|权利要求|权项)(?:齐全|全文完整|完整无缺)")
+_STUB_DENIAL = re.compile(r"(?:并?未(?:曾|被)?|没有(?:被)?|无|并非(?:被)?|非|不存在)(?:截断|残缺|缺失|缺文|悬空|不完整)")
+
+
+def _stub_scope_explained(value: object, entry: dict) -> bool:
+    if not isinstance(value, str):
+        return False
+    number = re.escape(unicodedata.normalize("NFKC", entry["raw_number"]))
+    subject = rf"权利要求|权项|项号|第\s*{number}\s*项|(?<!\d){number}\s*号权项"
+    mention = re.compile(r"(?:权利要求|权项|项号)\s*第?\s*([0-9]{1,12})|第\s*([0-9]{1,12})\s*项")
+    only_number = rf"仅(?:有|留|剩|存|保留)\s*(?:第\s*)?{number}(?!\d)"
+    text = unicodedata.normalize("NFKC", value)
+    if _STUB_DENIAL.search(re.sub(r"\s+", "", text)):
+        return False
+    for clause in re.split(r"[，,。；;！？!?\n]|但(?:是)?|另外|而且", text):
+        clause = _STUB_FIGURE_LIMIT.sub("", clause)
+        named = {int(match[1] or match[2]) for match in mention.finditer(clause)}
+        if (not re.search(r"附图|图件|图像", clause) and not _STUB_DOUBT.search(clause) and re.search(subject, clause)
+                and (not named or named == {entry["number"]}) and (_STUB_LOSS.search(clause) or re.search(only_number, clause))):
+            return True
+    return False
+
+
+def _stub_defect(defect: dict, entry: dict) -> bool:
+    start, end = defect.get("start"), defect.get("end")
+    return (defect["code"] == "claims_truncated" and defect["field"] == "claims"
+            and type(start) is int and type(end) is int
+            and max(start, entry["span"][0]) < min(end, entry["span"][1]))
+
+
+def _card_source(record: dict, field: str) -> str:
+    value = record.get(field)
+    return value.removeprefix("\ufeff") if isinstance(value, str) else ""
+
+
+def _technical_prose(value: str) -> str:
+    text = unicodedata.normalize("NFKC", value).casefold()
+    text = _GENERIC_READING_TERMS.sub(" ", _PUBLICATION_MENTION.sub(" ", text))
+    return " ".join(
+        word for word in _READING_WORD.findall(text)
+        if word not in _GENERIC_ENGLISH_WORDS and any(char.isalpha() for char in word)
+    )
+
+
+def _is_substantive(value: object, title: str = "", *, minimum: int = 2) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = _normalized_finding(value)
+    technical = _technical_prose(value)
+    return (
+        sum(char.isalpha() for char in technical) >= minimum
+        and not _VAGUE_FINDING.fullmatch(normalized)
+        and not _EMPTY_CARD_TEXT.fullmatch(normalized)
+        and not _CARD_HEADING.fullmatch(value.strip(" ：:\r\n\t"))
+        and normalized != _normalized_finding(title)
+    )
+
+
+def _section_content(text: str, start: int, end: int, title: str) -> list[tuple[int, int]]:
+    """Keep source offsets while ignoring headings, cover titles and placeholder lines."""
+    parts = []
+    for match in re.finditer(r"[^\r\n]+", text[start:end]):
+        line = match[0].strip()
+        if not _is_substantive(line, title):
+            continue
+        left = start + match.start() + len(match[0]) - len(match[0].lstrip())
+        parts.append((left, left + len(line)))
+    return parts
+
+
+def _card_sections(text: str, title: str) -> tuple[list[dict], list[int] | None]:
+    headings = list(_CARD_HEADING.finditer(text))
+    prefixes = {"PREAMBLE": "preamble", "BODY": "body"}
+    categories = {key: value[0] for key, value in _CARD_HEADING_GROUPS.items()} | prefixes
+    boundaries = [(match.start(), match.end(), match.lastgroup or "BODY") for match in headings]
+    if not boundaries:
+        boundaries.append((0, 0, "BODY"))
+    elif boundaries[0][0] > 0:
+        boundaries.insert(0, (0, 0, "PREAMBLE"))
+    sections = []
+    counts: Counter[str] = Counter()
+    effective: list[list[tuple[int, int]]] = []
+    for index, (start, content_start, label) in enumerate(boundaries):
+        end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(text)
+        parts = _section_content(text, content_start, end, title)
+        effective.append(parts)
+        counts[label] += 1
+        sections.append({"id": f"S_{label}#{counts[label]}", "category": categories[label], "index": counts[label],
+                         "start": start, "end": end, "substantial": bool(parts)})
+    bodies = [(section["category"], parts) for section, parts in zip(sections, effective, strict=True) if parts]
+    if not bodies:
+        return sections, None
+    implementations = [parts for kind, parts in bodies if kind == "implementation"]
+    intervals = implementations[-1] if implementations else [span for _, parts in bodies for span in parts]
+    length = sum(right - left for left, right in intervals)
+    if length < 1200:
+        tail = implementations[-1] if implementations else bodies[-1][1]
+        return sections, [tail[0][0], tail[-1][1]]
+
+    remaining = length * (50 if implementations else 60) // 100
+    for left, right in intervals:
+        if remaining < right - left:
+            target = left + remaining
+            # A long unpunctuated sentence cannot make the whole document count as its tail.
+            backtrack = min(150, (length * (50 if implementations else 40) // 100) * 15 // 100)
+            start = target
+            # The final implementation must still reach its latter half.
+            lower = target if implementations else max(left, target - backtrack)
+            upper = min(right, target + backtrack) if implementations else target
+            for boundary in (r"[。！？!?][”’」』）】)]*|(?<!\d)\.(?!\S)", r"[；;，,]"):
+                splits = [match.end() for match in re.compile(boundary).finditer(text, lower, upper)
+                          if match.end() < intervals[-1][1]]
+                if splits:
+                    start = splits[0] if implementations else splits[-1]
+                    break
+            return sections, [start, intervals[-1][1]]
+        remaining -= right - left
+    return sections, None
+
+
+def _expanded_claim_numbers(terms: str, available: set[int], *, join_pattern: str = _REFERENCE_JOIN) -> list[int] | None:
+    """Require actual membership, also for ranges crossing missing numbers."""
+    targets: set[int] = set()
+    for part in re.split(join_pattern, terms):
+        tokens = [raw.lstrip("0") or "0" for raw in re.findall(r"[0-9]+", part)]
+        if not tokens or len(tokens) > 2 or any(len(raw) > 12 for raw in tokens):
+            return None
+        first, last = int(tokens[0]), int(tokens[-1])
+        if not 0 < first <= last or last - first + 1 > len(available):
+            return None
+        targets.update(range(first, last + 1))
+    return sorted(targets) if targets and targets <= available else None
+
+
+def _card_claim_ranges(text: str, title: str) -> tuple[list[tuple[int | None, int, int]], list[str]]:
+    issues: list[str] = []
+    numbered = _claim_marks(text, issues)
+    intervals: list[tuple[int | None, int, int]] = list(numbered)
+    line_candidates = []
+    for match in _UNNUMBERED_CLAIM.finditer(text):
+        start, body = match.span()
+        line = _claim_body(re.split(r"[\r\n]", text[body:body + 512], maxsplit=1)[0])
+        if ((_INDEPENDENT_OPEN.match(line) or _BARE_INDEPENDENT_OPEN.match(line)
+             or _CLAIM_REFERENCE.match(line))
+                and (start == 0 or text[:start].rstrip().endswith(tuple(_CLAIM_SENTENCE_END)))):
+            line_candidates.append((None, start, body))
+    number_starts = {start for _, start, _ in numbered}
+    number_bodies = {body for _, _, body in numbered}
+    intervals.extend(mark for mark in line_candidates if mark[1] not in number_starts and mark[2] not in number_bodies)
+    if stub := _FINAL_CLAIM_STUB.search(text.translate(_CLAIM_LAYOUT)):
+        start = stub.start()
+        number = re.search(r"[0-9]+", stub[0])
+        if number is not None and not any(left <= start < body for _, left, body in numbered):
+            intervals.append((int(number[0]), start, len(text)))
+    intervals.sort(key=lambda item: item[1])
+    prefix_end = intervals[0][1] if intervals else len(text)
+    prefix = _CLAIM_HEADER.sub("", text[:prefix_end].strip(), count=1)
+    if _is_substantive(prefix, title):
+        intervals.insert(0, (None, 0, 0))
+    return intervals, issues
+
+
+def _card_defect(defects: list[dict], code: str, field: str, span: list[int], detail: str) -> None:
+    defects.append({
+        "id": f"CD{len(defects) + 1:02d}", "rules_version": CARD_RULES_VERSION, "code": code,
+        "kind": "confirmed_missing" if code == "empty_text" else "suspect", "severity": "high",
+        "field": field, "start": span[0], "end": span[1], "detail": detail,
+    })
+
+
+def _card_claim_entries(text: str, title: str, defects: list[dict], source_defects: list[dict]) -> list[dict]:
+    marks, parse_issues = _card_claim_ranges(text, title)
+    counts = Counter(number for number, _, _ in marks if number is not None)
+    available = set(counts)
+    unique_indices = {number: index for index, (number, _, _) in enumerate(marks)
+                      if number is not None and counts.get(number, 0) == 1}
+    claims: list[dict] = []
+    primary_refs = {}
+    previous_number = 0
+    for index, (number, start, body_start) in enumerate(marks):
+        end = marks[index + 1][1] if index + 1 < len(marks) else len(text)
+        span = [start, end]
+        raw = re.search(r"[0-9０-９]+", text[start:body_start])
+        entry = {
+            "entry_index": index, "raw_number": raw[0] if raw else "", "number": number, "span": span,
+            "kind": "unknown", "parents": [], "references": [], "reference_pending": False,
+            "pending_reason": None,
+        }
+        claims.append(entry)
+        if number is None or number > previous_number + 1 or number < previous_number:
+            _card_defect(defects, "claim_parse_issue", "claims", span, "编号缺失、跳号或倒序，请核对本项原文")
+        if number is not None:
+            previous_number = max(previous_number, number)
+        if number is not None and counts.get(number, 0) > 1:
+            _card_defect(defects, "claim_duplicate_number", "claims", span, "同一编号出现多次，本项按出现位置区分")
+        body = _claim_body(text[body_start:end])
+        opening = _CLAIM_REFERENCE.match(body)
+        tail = _CLAIM_REFERENCE_END.match(body, opening.end()) if opening else None
+        if opening and tail:
+            primary_refs[index] = _expanded_claim_numbers(opening["terms"], available)
+        elif _DEPENDENT_OPEN.match(body):
+            primary_refs[index] = None
+        if index in primary_refs:
+            parents = primary_refs[index]
+            if parents and all(unique_indices.get(parent, index) < index for parent in parents):
+                entry.update(kind="dependent", parents=parents)
+        elif _INDEPENDENT_OPEN.match(body) or _BARE_INDEPENDENT_OPEN.match(body):
+            entry["kind"] = "independent"
+        rest = body[tail.end():] if tail else body
+        if _REFERENCE_MENTION.search(rest) or (index in primary_refs and entry["kind"] == "unknown"):
+            references = _associated_references(rest, number, counts, 0) if number is not None else None
+            if index in primary_refs and entry["kind"] == "unknown":
+                references = primary_refs[index]
+            entry.update(references=references, reference_pending=True,
+                         pending_reason="从属或后文关联引用需要回查原文")
+    # A backward link can still be part of a cycle if another entry points forward.
+    for entry in claims:
+        index = entry["entry_index"]
+        pending = deque(primary_refs.get(index) or ())
+        visited: set[int] = set()
+        while pending:
+            parent_index = unique_indices.get(pending.popleft())
+            if parent_index == index:
+                entry.update(kind="unknown", parents=[], references=primary_refs[index],
+                             reference_pending=True, pending_reason="权项存在循环引用")
+                break
+            if parent_index is not None and parent_index not in visited:
+                visited.add(parent_index)
+                pending.extend(primary_refs.get(parent_index) or ())
+        left, right = entry["span"]
+        fragment = text[left:right].translate(_CLAIM_LAYOUT).strip()
+        if (entry["kind"] == "unknown" and index == len(claims) - 1
+                and _FINAL_CLAIM_STUB.fullmatch(fragment)):
+            entry["empty_stub"] = True
+            if not any(_stub_defect(defect, entry) for defect in source_defects):
+                _card_defect(defects, "claims_truncated", "claims", entry["span"], "末尾仅存权项编号，原件缺该项正文")
+        elif entry["kind"] == "unknown":
+            _card_defect(defects, "claim_unknown_kind", "claims", entry["span"], "不能确定本项的独立或从属类型")
+        if entry["reference_pending"]:
+            _card_defect(defects, "claim_reference_pending", "claims", entry["span"], entry["pending_reason"])
+    for issue in parse_issues:
+        _card_defect(defects, "claim_parse_issue", "claims", [0, len(text)], issue)
+    if not any(
+        _section_content(text, body, entry["span"][1], title)
+        for entry, (_, _, body) in zip(claims, marks, strict=True)
+    ):
+        _card_defect(defects, "empty_text", "claims", [0, len(text)], "权利要求无可读正文")
+    return claims
+
+
+def card_reading_plan(record: dict) -> dict:
+    """Derive all card ranges from the stored source without changing slice plans."""
+    title = record.get("title", "")
+    title = title if isinstance(title, str) else ""
+    defects: list[dict] = []
+    source_defects = deepcopy(record.get("source_defects", []))
+    claims = _card_claim_entries(_card_source(record, "claims"), title, defects, source_defects)
+    description = _card_source(record, "description")
+    sections, tail = _card_sections(description, title)
+    if tail is None:
+        _card_defect(defects, "empty_text", "description", [0, len(description)], "说明书无可读正文")
+    return {
+        "rules_version": CARD_RULES_VERSION, "claims": claims, "claim_count": len(claims),
+        "independent_indices": [entry["entry_index"] for entry in claims if entry["kind"] == "independent"],
+        "dependent_indices": [entry["entry_index"] for entry in claims if entry["kind"] == "dependent"],
+        "unknown_indices": [entry["entry_index"] for entry in claims if entry["kind"] == "unknown"],
+        "sections": sections, "tail_span": tail, "claim_defects": defects, "source_defects": source_defects,
+        "all_defects": source_defects + defects, "identity_facts": deepcopy(record.get("identity_facts", [])),
+    }
+
+
+_CARD_PROSE_FIELDS = ("problem", "core_route", "mechanism", "conditions_and_params")
+_CARD_KEYS = {
+    "format", "card_rules_version", *_BATCH_IDENTITY, *_CARD_PROSE_FIELDS, "section_notes", "claim_notes",
+    "facts", "embodiments_and_tail", "claimed_effects", "identity_notes", "anomaly_responses", "conclusion_scope",
+}
+_FACT_ID = re.compile(r"F(?:0[1-9]|[1-9][0-9]+)", re.ASCII)
+_READER_DEFECT_ID = re.compile(r"R(?:0[1-9]|[1-9][0-9]+)", re.ASCII)
+_HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
+_QUOTE_FIELDS = {"quote", "quote_span"}
+_QUOTE_SUMMARY = {"summary", *_QUOTE_FIELDS}
+_TAIL_NOTE = re.compile(r"无(?:新增|另外|额外)(?:的)?(?:发现|内容|方案|参数)|未(?:见|发现)(?:新|其他|新增)")
+
+
+def _text_value(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _card_bindings_ok(record: dict, draft: dict) -> bool:
+    if (not all(_text_value(record.get(key)) for key in ("task_id", "run_id", "record_sha256"))
+            or type(record.get("generation")) is not int or record["generation"] < 1
+            or not _HEX_SHA256.fullmatch(record["record_sha256"])
+            or record.get("kind", "technical") != "technical"):
+        return False
+    try:
+        expected = fingerprint({key: value for key, value in record.items() if key != "record_sha256"})
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+    return expected == record["record_sha256"] and all(
+        type(draft.get(key)) is type(record[key]) and draft[key] == record[key] for key in _BATCH_IDENTITY
+    )
+
+
+def _card_rows(value: object, label: str, issues: list[str], *, required: bool = False) -> list[dict]:
+    if not isinstance(value, list) or any(not isinstance(row, dict) for row in value) or (required and not value):
+        issues.append(f"{label} 必须是{'非空' if required else ''}对象数组")
+        return []
+    return value
+
+
+def _has_keys(value: object, keys: set[str], optional: set[str] | None = None) -> bool:
+    return isinstance(value, dict) and keys <= value.keys() <= keys | (optional or set())
+
+
+def _quote_in(source: str, bounds: list[int] | None, quote: object, span: object, title: str) -> bool:
+    return _is_substantive(quote, title) and _exact_quote_span(source, bounds, quote, span)
+
+
+def _exact_quote_span(source: str, bounds: list[int] | None, quote: object, span: object) -> bool:
+    if (bounds is None or not isinstance(span, list) or len(span) != 2
+            or any(type(offset) is not int for offset in span)):
+        return False
+    left, right = span
+    return bounds[0] <= left < right <= min(len(source), bounds[1]) and source[left:right] == quote
+
+
+def _claim_location(loc: str, claims: list[dict]) -> list[dict]:
+    index = re.fullmatch(r"C#([0-9]{1,12})", loc, re.IGNORECASE)
+    if index:
+        ordinal = int(index[1])
+        return [claims[ordinal]] if ordinal < len(claims) else []
+    number = re.fullmatch(r"权(?:利要求)?\s*第?\s*([0-9]{1,12})\s*项?", loc)
+    return [entry for entry in claims if number and entry["number"] == int(number[1])]
+
+
+def _fact_intervals(plan: dict, loc: str) -> tuple[str, list[list[int]]]:
+    sections = [
+        [section["start"], section["end"]] for section in plan["sections"]
+        if section["substantial"] and section["id"] == loc
+    ]
+    if sections:
+        return "description", sections
+    return "claims", [entry["span"] for entry in _claim_location(loc, plan["claims"])]
+
+
+def _valid_card_claim(note: dict, entry: dict, source: str, title: str) -> bool:
+    kind = entry["kind"]
+    fields = {"independent": ("subject", "features", "relation"), "dependent": ("addition",), "unknown": ("note",)}
+    required = {"entry_index", "kind", *_QUOTE_FIELDS, *fields[kind]}
+    if kind == "dependent":
+        required.update(("parents", "is_key"))
+    if not _has_keys(note, required, {"references"} if kind == "independent" else None) or note["kind"] != kind:
+        return False
+    if entry.get("empty_stub") is True:
+        quote = note["quote"]
+        fragment = quote.translate(_CLAIM_LAYOUT).strip() if isinstance(quote, str) else ""
+        number = re.search(r"[0-9]+", fragment) if _FINAL_CLAIM_STUB.fullmatch(fragment) else None
+        return (number is not None and int(number[0]) == entry["number"]
+                and _exact_quote_span(source, entry["span"], quote, note["quote_span"])
+                and _stub_scope_explained(note["note"], entry))
+    if not all(_is_substantive(note[key], title, minimum=1 if key == "subject" else 2) for key in fields[kind]):
+        return False
+    for key in ("parents", "references"):
+        if key in note:
+            numbers = note[key]
+            if (not isinstance(numbers, list) or any(type(number) is not int for number in numbers)
+                    or sorted(numbers) != entry[key]):
+                return False
+    return ("is_key" not in note or type(note["is_key"]) is bool) and _quote_in(
+        source, entry["span"], note["quote"], note["quote_span"], title,
+    )
+
+
+def _publication_keys(publication: object) -> set[str]:
+    key = _normalized_finding(publication) if isinstance(publication, str) else ""
+    return {key, _PUBLICATION_KIND_SUFFIX.sub("", key)}
+
+
+def _publication_mentions(value: str) -> list[str]:
+    return [match[0] for match in _PUBLICATION_MENTION.finditer(unicodedata.normalize("NFKC", value))]
+
+
+def _card_has_foreign_publication(value: object, allowed: set[str], path: tuple = ()) -> bool:
+    if isinstance(value, str):
+        if len(path) == 3 and path[0] == "identity_notes" and path[2] in {"table_pub", "embedded_pub"}:
+            return False  # These two values are checked against the matching identity fact below.
+        return any(_normalized_finding(mention) not in allowed for mention in _publication_mentions(value))
+    if isinstance(value, dict):
+        return any(
+            _card_has_foreign_publication(key, allowed) or _card_has_foreign_publication(item, allowed, (*path, key))
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_card_has_foreign_publication(item, allowed, (*path, index)) for index, item in enumerate(value))
+    return False
+
+
+_TEST_CONDITION = re.compile(
+    r"(?:工况|条件|负载|载荷|环境|转速|流量|压差|恒温|恒压|在.{1,35}(?:下|时)|"
+    r"under\s+|at\s+\d|load(?:ed)?|temperature|pressure)", re.IGNORECASE,
+)
+_TEST_OBSERVED = re.compile(r"实测|测得|测量|记录到|观察到|试验结果|测试结果|measured|observed|recorded", re.IGNORECASE)
+_TEST_NEGATIVE = re.compile(
+    r"(?:未\s*(?:(?:做|作|开展|进行|实施|完成|取得|得到|观察到|测得|检测到|测量|验证|达到)"
+    r"|实测|测试|试验|实验|检测)|无(?:实测|测试|试验|测量|数据)|没有(?:进行|实测|测试|试验|数据)|"
+    r"no\s+(?:test|measurement|data)|not\s+(?:been\s+)?(?:tested|measured|observed))", re.IGNORECASE,
+)
+_TEST_TARGET = re.compile(
+    r"目标值|仅为目标|设定值|设计目标|设计值|预期|拟定|额定值|(?:目标|设计|设定)为|"
+    r"设(?:定|为)\s*[+-]?[0-9]|(?:target|expected|set)\s+value", re.IGNORECASE,
+)
+_TEST_ACTION = re.compile(r"实测|试验结果|测试结果|实验结果|测量值|measured|(?:test|trial)\s+result", re.IGNORECASE)
+_TEST_MODALITY = re.compile(
+    r"未能|尚未|尚待|无法\s*(?:实测|测试|试验|验证)|是否|能否|可否|待验证|待确认|"
+    r"应\s*(?:不\s*)?(?:低于|高于|达到|小于|大于|满足|当|为)",
+)
+_VERIFY_EVIDENCE_CLAIM = "verify_evidence_claim"
+_VERIFY_EMPTY_CLAIM_STUB = "verify_empty_claim_stub"
+_SELECTED_REVIEW_ITEM = "selected_review_item"
+_EXTERNAL_REVIEW = {
+    _VERIFY_EVIDENCE_CLAIM: ("实测或仿真证据", "宣称含实测或仿真数据，须经主控回查或独立复核处置确认"),
+    _VERIFY_EMPTY_CLAIM_STUB: ("残缺权项", "含末尾残缺权项号，须经主控回查或独立复核处置确认受限范围"),
+    _SELECTED_REVIEW_ITEM: ("入选抽审", "入选批次抽审或原件风险必审队列，须经主控回查或独立复核处置销项"),
+}
+_TEST_BOUNDARY = re.compile(r"[。！？；;\r\n]")
+_TEST_NUMBER = re.compile(rf"(?<![\d.])[+-]?\d+(?:\.\d+)?\s*(?:{_CLAIM_UNIT}|毫秒|rpm|dB|N·m|N|W|J|kW)(?![a-z])",
+                          re.IGNORECASE)
+_TEST_METRIC = re.compile(
+    r"响应|振动|误差|位移|温度|压力|压降|泄漏|流量|效率|能耗|电流|电压|功率|速度|转速|扭矩|力|厚度|距离|"
+    r"延迟|用时|精度|强度|噪声|磨损|行程|开度|频率"
+    r"|response|vibration|error|displacement|leakage|efficiency|noise|flow|pressure|speed|current",
+    re.IGNORECASE,
+)
+_EFFECT_METHOD = re.compile(r"仿真|有限元|模拟|建模|求解|算例|计算|公式|代入|推导|simulation|model|solver|equation|calculation",
+                            re.IGNORECASE)
+_EFFECT_INPUT = re.compile(r"输入|初始|边界|假设|设定|代入|给定|取值|参数|input|initial|boundary|assum", re.IGNORECASE)
+_EFFECT_OUTPUT = re.compile(r"输出|结果|得到|算得|求得|预测|解得|output|result|yield|predict", re.IGNORECASE)
+_EFFECT_REVIEWED = re.compile(r"已核|已读|所读|所核|核查范围|本件(?:原文|文字)|说明书|权利要求|reviewed|examined", re.IGNORECASE)
+_EFFECT_ABSENT = re.compile(
+    r"未(?:见|发现|披露|提供|公开|记载)|无(?:实测|披露|数据|试验|测试)|没有|not\s+(?:disclosed|found)|no\s+",
+    re.IGNORECASE,
+)
+
+
+def _test_is_non_observational(text: str) -> bool:
+    text = unicodedata.normalize("NFKC", text)
+    compact = re.sub(r"\s+", "", text)
+    return any(pattern.search(view) for pattern in (_TEST_NEGATIVE, _TEST_TARGET, _TEST_MODALITY)
+               for view in (text, compact))
+
+
+def _has_test_observation(quote: str) -> bool:
+    quote = unicodedata.normalize("NFKC", quote)
+    if _test_is_non_observational(quote):
+        return False
+    for sentence in _TEST_BOUNDARY.split(quote):
+        condition = False
+        for clause in re.split(r"[，,]", sentence):
+            observed = _TEST_OBSERVED.search(clause)
+            if observed and (condition or _TEST_CONDITION.search(clause) or _TEST_ACTION.search(clause)):
+                result = clause[observed.end():]
+                if _TEST_NUMBER.search(result) and _TEST_METRIC.search(clause):
+                    return True
+            condition = bool(_TEST_CONDITION.search(clause))
+    return False
+
+
+def _test_observation_context(source: str, span: list[int]) -> bool:
+    left, right = span
+    start = 0
+    for boundary in _TEST_BOUNDARY.finditer(source, 0, left):
+        start = boundary.end()
+    boundary = _TEST_BOUNDARY.search(source, right)
+    context = source[start:boundary.start() if boundary else len(source)]
+    return not _test_is_non_observational(context)
+
+
+def _card_effect_ok(row: dict, record: dict, title: str) -> bool:
+    if not _has_keys(row, {"effect", "evidence_level", "evidence_quote", "evidence_span"}):
+        return False
+    effect, level, quote, span = (row[key] for key in ("effect", "evidence_level", "evidence_quote", "evidence_span"))
+    if not _text_value(effect) or level not in CARD_EVIDENCE_LEVELS or not isinstance(quote, str):
+        return False
+    if level == "none_disclosed":
+        return span is None and not quote.strip() and bool(_EFFECT_REVIEWED.search(effect) and _EFFECT_ABSENT.search(effect))
+    matches = [source for field in ("description", "claims") if
+               _quote_in(source := _card_source(record, field), [0, len(source)], quote, span, title)]
+    if not matches:
+        return False
+    if level == "test_data":
+        return _has_test_observation(quote) and all(_test_observation_context(source, span) for source in matches)
+    if level in {"simulation", "worked_example"}:
+        denied = re.search(r"(?:未(?:做|作|开展|进行|实施|完成)|无|没有)\s*(?:仿真|模拟|计算|算例)", quote)
+        return bool(not denied and _EFFECT_METHOD.search(quote) and _EFFECT_INPUT.search(quote)
+                    and _EFFECT_OUTPUT.search(quote))
+    return True
+
+
+def _card_identities_ok(rows: list[dict], plan: dict, record: dict) -> bool:
+    facts = {fact["fact_id"]: fact for fact in plan["identity_facts"]}
+    seen = set()
+    keys = {"fact_id", "relation", "table_pub", "embedded_pub", "date_note"}
+    family = record.get("biblio", {}).get("family", "")
+    if record.get("biblio_meta", {}).get("family", {}).get("suspect_reason"):
+        family = ""
+    family_publications = set(map(_normalized_finding, _publication_mentions(family)))
+    for row in rows:
+        if not _has_keys(row, keys) or not all(isinstance(row[key], str) for key in keys - {"embedded_pub"}):
+            return False
+        identity = row["fact_id"]
+        fact = facts.get(identity)
+        if (fact is None or identity in seen or row["table_pub"] != fact["table_pub"]
+                or row["embedded_pub"] != fact["embedded_publication"]):
+            return False
+        allowed = {"filing_date_mismatch": {"date_conflict"},
+                   "divisional_notice": {"divisional_notice"}}.get(fact["conflict_type"], {"unknown"})
+        embedded = _normalized_finding(fact["embedded_publication"] or "")
+        if fact["conflict_type"] == "embedded_pub_mismatch" and embedded.startswith("cn") and embedded in family_publications:
+            allowed.add("same_family_embedded_cn")
+        if row["relation"] not in allowed:
+            return False
+        seen.add(identity)
+    return True
+
+
+def _card_anomaly_ids(rows: list[dict], plan: dict, issues: list[str]) -> set[str]:
+    expected = {defect["id"]: defect for defect in plan["all_defects"]}
+    stubs = [entry for entry in plan["claims"] if entry.get("empty_stub")]
+    seen: set[str] = set()
+    keys = {"defect_id", "code", "detail", "impact", "limited_scope"}
+    for row in rows:
+        if not _has_keys(row, keys) or not all(_text_value(row[key]) for key in keys):
+            issues.append("anomaly_responses 有缺字段或内容为空")
+            continue
+        identity = row["defect_id"]
+        defect = expected.get(identity)
+        expected_code = defect["code"] if defect else ("reader_found" if _READER_DEFECT_ID.fullmatch(identity) else None)
+        if (identity in seen or row["code"] != expected_code
+                or not all(_is_substantive(row[key]) for key in ("detail", "impact", "limited_scope"))):
+            issues.append(f"anomaly_responses [{identity}] 无效或重复")
+            continue
+        if defect and any(_stub_defect(defect, entry)
+                          and not all(_stub_scope_explained(row[key], entry) for key in ("impact", "limited_scope"))
+                          for entry in stubs):
+            issues.append(f"anomaly_responses [{identity}] 须说明残缺权项对判断和适用范围的影响")
+            continue
+        seen.add(identity)
+    return seen
+
+
+def _card_risk_signals(draft: dict, quotations: list[tuple[str, str, str, list[int]]], record: dict) -> list[dict]:
+    measures: Counter[str] = Counter()
+    for prose, quote, field, span in quotations:
+        prose_terms = _reading_terms(prose)
+        quote_terms = _reading_terms(quote)
+        if prose_terms and quote_terms and not prose_terms & quote_terms:
+            measures["low_term_overlap"] += 1
+        if len(_normalized_finding(prose)) >= 12 and _normalized_finding(prose) in _normalized_finding(quote):
+            measures["verbatim_copy"] += 1
+        if field == "description" and span[1] <= len(_card_source(record, field)) * 0.35:
+            measures["early_quote_cluster"] += 1
+    descriptions = {
+        "low_term_overlap": "部分归纳与对应原文引文的具体术语缺少词面交集",
+        "verbatim_copy": "部分归纳疑似直接复写引文",
+        "early_quote_cluster": "说明书引文多集中于前段",
+    }
+    thresholds = {"low_term_overlap": 1, "verbatim_copy": 1, "early_quote_cluster": 3}
+    task_id = draft["task_id"]
+    return [
+        {"risk_id": f"RS-{task_id}-{code}", "code": code, "task_id": task_id, "detail": detail}
+        for code, detail in descriptions.items()
+        if measures[code] >= thresholds[code]
+        and (code != "early_quote_cluster" or measures[code] * 4 >= 3 * sum(
+            field == "description" for _, _, field, _ in quotations
+        ))
+    ]
+
+
+def _card_fact_retirements(draft: dict, previous: dict | None, facts: list[str],
+                           plan: dict, sources: dict, issues: list[str]) -> None:
+    rows = _card_rows(draft.get("retired_fact_ids", []), "retired_fact_ids", issues)
+    keys = {"fact_id", "loc", "quote_span"}
+    retired = {}
+    for row in rows:
+        identity, loc, span = row.get("fact_id"), row.get("loc"), row.get("quote_span")
+        if (not _has_keys(row, keys) or not isinstance(identity, str) or not _FACT_ID.fullmatch(identity)
+                or identity in retired or identity in facts or not isinstance(loc, str) or not loc.strip()
+                or not isinstance(span, list) or len(span) != 2 or any(type(offset) is not int for offset in span)):
+            issues.append("retired_fact_ids 无效、重复或复用了退役编号")
+            continue
+        field, intervals = _fact_intervals(plan, loc)
+        if not any(left <= span[0] < span[1] <= min(right, len(sources[field])) for left, right in intervals):
+            issues.append(f"retired_fact_ids [{identity}] 原证据位置无效")
+            continue
+        retired[identity] = row
+    if previous is not None:
+        previous_rows = previous.get("retired_fact_ids", [])
+        if rows[:len(previous_rows)] != previous_rows:
+            issues.append("retired_fact_ids 不得删改或重排既有退役记录")
+        for fact in previous.get("facts", []):
+            identity = fact["fact_id"]
+            if identity not in facts and retired.get(identity) != {key: fact[key] for key in keys}:
+                issues.append(f"facts [{identity}] 移除后须留原证据位置于 retired_fact_ids")
+
+
+def _external_review_risk(task_id: str, code: str) -> dict:
+    return {"risk_id": f"RS-{task_id}-{code}", "code": code, "task_id": task_id, "detail": _EXTERNAL_REVIEW[code][1]}
+
+
+def check_card(record: dict, draft: object, *, plan: dict | None = None, previous_draft: dict | None = None) -> dict:
+    """Derive text coverage and evidentiary limits from a bound, decoded card object."""
+    plan = card_reading_plan(record) if plan is None else plan
+    sections = {section["id"]: section for section in plan["sections"] if section["substantial"]}
+    claims = plan["claims"]
+    issues: list[str] = []
+    uncovered_sections = list(sections)
+    uncovered_claims = list(range(len(claims)))
+    fact_ids: list[str] = []
+    quotations: list[tuple[str, str, str, list[int]]] = []
+    levels: set[str] = set()
+    anomaly_ids: set[str] = set()
+    previous_facts = {row["fact_id"]: row for row in (previous_draft or {}).get("facts", [])}
+    if not _has_keys(draft, _CARD_KEYS, {"retired_fact_ids"}) or not isinstance(draft, dict):
+        issues.append("精读卡须使用固定 18 个字段，可选 retired_fact_ids")
+    elif (draft["format"] != "card" or type(draft["card_rules_version"]) is not int
+          or draft["card_rules_version"] != CARD_RULES_VERSION or not _card_bindings_ok(record, draft)):
+        issues.append("精读卡格式、规则版本或任务、运行、代次、原件指纹绑定无效")
+    else:
+        title = record.get("title", "")
+        title = title if isinstance(title, str) else ""
+        sources = {key: _card_source(record, key) for key in ("description", "claims")}
+        free_fields = {key: value for key, value in draft.items() if key not in _BATCH_IDENTITY}
+        if _card_has_foreign_publication(free_fields, _publication_keys(record.get("publication"))):
+            issues.append("精读卡自由文本含本篇之外的公开号")
+        for key in _CARD_PROSE_FIELDS:
+            if not _text_value(draft[key]):
+                issues.append(f"{key} 须填非空文字")
+
+        section_ids = []
+        for note in _card_rows(draft["section_notes"], "section_notes", issues):
+            identity = note.get("section_id")
+            section = sections.get(identity) if isinstance(identity, str) else None
+            if (section and _has_keys(note, {"section_id", *_QUOTE_SUMMARY})
+                    and _is_substantive(note["summary"], title)
+                    and _quote_in(sources["description"], [section["start"], section["end"]],
+                                  note["quote"], note["quote_span"], title)):
+                section_ids.append(identity)
+                quotations.append((note["summary"], note["quote"], "description", note["quote_span"]))
+            else:
+                issues.append("section_notes 含无效章节、归纳或引文偏移")
+        if section_ids != list(sections):
+            issues.append("section_notes 须逐一按原文顺序覆盖全部实质章节")
+        uncovered_sections = [identity for identity in sections if section_ids.count(identity) != 1]
+
+        claim_indices = []
+        for note in _card_rows(draft["claim_notes"], "claim_notes", issues):
+            index = note.get("entry_index")
+            if (type(index) is int and 0 <= index < len(claims)
+                    and _valid_card_claim(note, claims[index], sources["claims"], title)):
+                claim_indices.append(index)
+                summary = " ".join(note[key] for key in ("features", "relation", "addition", "note") if key in note)
+                quotations.append((summary, note["quote"], "claims", note["quote_span"]))
+            else:
+                issues.append("claim_notes 含无效权项、结构或引文偏移")
+        if claim_indices != list(range(len(claims))):
+            issues.append("claim_notes 须逐一按出现顺序覆盖全部权项")
+        uncovered_claims = [index for index in range(len(claims)) if claim_indices.count(index) != 1]
+
+        for fact in _card_rows(draft["facts"], "facts", issues, required=True):
+            keys = {"fact_id", "category", "statement", "loc"}
+            identity = fact.get("fact_id")
+            if (not _has_keys(fact, keys | _QUOTE_FIELDS)
+                    or not all(_text_value(fact[key]) for key in keys)
+                    or not isinstance(identity, str) or not _FACT_ID.fullmatch(identity)
+                    or identity in fact_ids or not _is_substantive(fact["statement"], title)):
+                issues.append("facts 含无效、未说明或重复的事实 ID")
+                continue
+            field, intervals = _fact_intervals(plan, fact["loc"])
+            if not any(_quote_in(sources[field], span, fact["quote"], fact["quote_span"], title) for span in intervals):
+                issues.append(f"facts [{identity}] 引文未命中指定原文位置")
+                continue
+            old = previous_facts.get(identity)
+            if old is not None:
+                start, end = fact["quote_span"]
+                old_start, old_end = old["quote_span"]
+                overlap = sources[field][max(start, old_start):min(end, old_end)]
+                if old["loc"] != fact["loc"] or sum(char.isalnum() for char in overlap) < 2:
+                    issues.append(f"facts [{identity}] 已换证据位置，请使用新的事实 ID")
+                    continue
+            fact_ids.append(identity)
+            quotations.append((fact["statement"], fact["quote"], field, fact["quote_span"]))
+
+        _card_fact_retirements(draft, previous_draft, fact_ids, plan, sources, issues)
+
+        tail = draft["embodiments_and_tail"]
+        if (isinstance(tail, dict) and _has_keys(tail, _QUOTE_SUMMARY)
+                and (_is_substantive(tail["summary"], title)
+                     or isinstance(tail["summary"], str) and _TAIL_NOTE.search(tail["summary"]))
+                and _quote_in(sources["description"], plan["tail_span"], tail["quote"], tail["quote_span"], title)):
+            quotations.append((tail["summary"], tail["quote"], "description", tail["quote_span"]))
+        else:
+            issues.append("embodiments_and_tail 须说明并引用实质尾段")
+
+        for effect in _card_rows(draft["claimed_effects"], "claimed_effects", issues, required=True):
+            if _card_effect_ok(effect, record, title):
+                levels.add(effect["evidence_level"])
+            else:
+                issues.append("claimed_effects 的陈述、证据等级或原文引文无效")
+
+        if not _card_identities_ok(_card_rows(draft["identity_notes"], "identity_notes", issues), plan, record):
+            issues.append("identity_notes 未按程序身份事实的方向、值或关系登记")
+        anomaly_ids = _card_anomaly_ids(_card_rows(draft["anomaly_responses"], "anomaly_responses", issues), plan, issues)
+        conclusion = draft["conclusion_scope"]
+        if (not isinstance(conclusion, dict) or not _has_keys(conclusion, {"confirmed", "limited_or_unconfirmed"})
+                or not _is_substantive(conclusion["confirmed"], title)
+                or not _text_value(conclusion["limited_or_unconfirmed"])):
+            issues.append("conclusion_scope 须写明已证实内容及受限范围")
+        elif any(entry.get("empty_stub") and not _stub_scope_explained(conclusion["limited_or_unconfirmed"], entry)
+                 for entry in claims):
+            issues.append("conclusion_scope 须保留末尾权项正文残缺的判断范围")
+
+    needed_anomalies = list(dict.fromkeys(
+        [defect["id"] for defect in plan["all_defects"]]
+        + [row["defect_id"] for row in (previous_draft or {}).get("anomaly_responses", [])]
+    ))
+    missing_anomalies = [identity for identity in needed_anomalies if identity not in anomaly_ids]
+    if missing_anomalies:
+        issues.append("缺少异常逐条回应：" + "、".join(missing_anomalies))
+    empty_source = any(defect["code"] == "empty_text" for defect in plan["all_defects"])
+    if not sections or not claims or empty_source:
+        issues.append("原件缺少有效文字，无法完成精读覆盖")
+    issues = list(dict.fromkeys(issues))
+    missing = [*uncovered_sections, *uncovered_claims, *missing_anomalies]
+    next_entry = None
+    if uncovered_sections:
+        next_entry = {"kind": "section", **sections[uncovered_sections[0]]}
+    elif uncovered_claims:
+        next_entry = {**claims[uncovered_claims[0]], "kind": "claim"}
+    elif missing_anomalies:
+        next_entry = {"kind": "anomaly", "defect_id": missing_anomalies[0]}
+    source_integrity = "no_detected_defect"
+    if any(defect["kind"] == "confirmed_missing" for defect in plan["all_defects"]):
+        source_integrity = "defective"
+    elif plan["all_defects"] or plan["identity_facts"] or record.get("warnings"):
+        source_integrity = "unknown"
+    limited = ["figures_unreviewed"]
+    if "test_data" not in levels:
+        limited.append("no_test_data")
+    if source_integrity != "no_detected_defect" or any(_READER_DEFECT_ID.fullmatch(x) for x in anomaly_ids):
+        limited.append("source_limits")
+    if not isinstance(draft, dict) or issues:
+        limited.append("incomplete_card")
+    risks = _card_risk_signals(draft, quotations, record) if isinstance(draft, dict) and quotations else []
+    if levels & {"test_data", "simulation"}:
+        risks.append(_external_review_risk(record["task_id"], _VERIFY_EVIDENCE_CLAIM))
+    if any(entry.get("empty_stub") for entry in claims) and _text_value(record.get("task_id")):
+        risks.append(_external_review_risk(record["task_id"], _VERIFY_EMPTY_CLAIM_STUB))
+    return {
+        "valid": not issues, "reading_coverage": "incomplete" if issues else "complete",
+        "source_integrity": source_integrity, "conclusion_scope_status": "limited" if len(limited) > 1 else "full_text_only",
+        "issues": issues, "missing": missing, "next_entry": next_entry, "risk_signals": risks,
+        "limited_reasons": limited, "fact_ids": fact_ids, "claim_count": len(claims),
+    }
+
+
+def _clone_shingles(value: str, title: str) -> set[str]:
+    text = _normalized_finding(_technical_prose(value))
+    heading = _normalized_finding(_technical_prose(title))
+    if len(heading) >= 4:
+        text = text.replace(heading, "")
+    if len(text) < 48:
+        return set()
+    windows = {text[index:index + 4] for index in range(len(text) - 3)}
+    return windows if len(windows) >= 20 else set()
+
+
+def _card_technical_text(card: dict) -> str:
+    prose = [card.get(key, "") for key in _CARD_PROSE_FIELDS]
+    for field, keys in (
+        ("section_notes", ("summary",)), ("claim_notes", ("features", "addition", "relation")),
+        ("facts", ("statement",)),
+    ):
+        for row in card.get(field, []):
+            prose.extend(row.get(key, "") for key in keys)
+    return " ".join(prose)
+
+
+def _similarity(left: set[str], right: set[str]) -> float:
+    return len(left & right) / len(left | right)
+
+
+def cross_card_clone_risks(records_by_id: dict[str, dict], cards_by_id: dict[str, dict]) -> list[dict]:
+    """Compare technical prose and source text independently on a stable task order."""
+    candidates = {}
+    for task_id in sorted(records_by_id.keys() & cards_by_id.keys()):
+        record = records_by_id[task_id]
+        title = record.get("title", "")
+        card = _clone_shingles(_card_technical_text(cards_by_id[task_id]), title)
+        source = _clone_shingles(_card_source(record, "claims") + " " + _card_source(record, "description"), title)
+        if card and source:
+            candidates[task_id] = card, source
+    risks = []
+    for first, second in combinations(candidates, 2):
+        left_card, left_source = candidates[first]
+        right_card, right_source = candidates[second]
+        card_similarity = _similarity(left_card, right_card)
+        if card_similarity < 0.86:
+            continue
+        source_similarity = _similarity(left_source, right_source)
+        if source_similarity <= 0.30:
+            risks.append({
+                "risk_id": f"RS-clone-{first}-{second}", "code": "card_clone_suspect", "task_ids": [first, second],
+                "card_similarity": round(card_similarity, 6), "source_similarity": round(source_similarity, 6),
+                "detail": "不同原件的精读卡技术表述高度雷同，须分别回查",
+            })
+    return risks
+
+
+_DISPOSITION_KEYS = {
+    "task_id", "risk_id", "record_sha256", "draft_sha256", "reviewer_role", "checked_loc", "outcome", "limit_note",
+}
+
+
+def validate_dispositions(
+    dispositions_data: object, *, tasks_by_id: dict[str, dict], records_by_id: dict[str, dict],
+    drafts_by_id: dict[str, dict], expected_risks: list[dict],
+) -> dict:
+    """Verify each expected risk against the current task, record and stored draft."""
+    issues: list[str] = []
+    expected: set[tuple[str, str]] = set()
+    needs_external_review: dict[tuple[str, str], str] = {}
+    for risk in expected_risks:
+        task_ids = risk.get("task_ids", [risk.get("task_id")])
+        for task_id in task_ids:
+            pair = (task_id, risk["risk_id"])
+            expected.add(pair)
+            code = risk.get("code")
+            if code in _EXTERNAL_REVIEW:
+                needs_external_review[pair] = _EXTERNAL_REVIEW[code][0]
+    rows = _card_rows([] if dispositions_data is None else dispositions_data, "dispositions", issues)
+    entries = defaultdict(list)
+    for row in rows:
+        if (set(row) != _DISPOSITION_KEYS or not all(isinstance(row[key], str) for key in _DISPOSITION_KEYS)
+                or not _text_value(row["checked_loc"])
+                or row["reviewer_role"] not in DISPOSITION_ROLES or row["outcome"] not in DISPOSITION_OUTCOMES
+                or not _HEX_SHA256.fullmatch(row["record_sha256"]) or not _HEX_SHA256.fullmatch(row["draft_sha256"])
+                or (row["outcome"] == "accepted_with_limit" and not _is_substantive(row["limit_note"]))):
+            issues.append("dispositions 含无效字段、角色、处置状态或复查位置")
+            continue
+        entries[(row["task_id"], row["risk_id"])].append(row)
+    expired = set()
+    done = set()
+    counts = dict.fromkeys(DISPOSITION_ROLES, 0)
+    accepted = []
+    for pair, matched in entries.items():
+        task_id, risk_id = pair
+        if len(matched) != 1:
+            issues.append(f"处置重复 [{task_id}/{risk_id}]")
+            continue
+        if pair not in expected or task_id not in tasks_by_id:
+            issues.append(f"处置未对应当前风险 [{task_id}/{risk_id}]")
+            continue
+        row = matched[0]
+        if pair in needs_external_review and row["reviewer_role"] not in {"coordinator_backcheck", "independent_review"}:
+            issues.append(f"{needs_external_review[pair]}须主控回查或独立复核 [{task_id}/{risk_id}]")
+            continue
+        record = records_by_id.get(task_id)
+        draft = drafts_by_id.get(task_id)
+        task = tasks_by_id[task_id]
+        if (record is None or draft is None or row["record_sha256"] != record.get("record_sha256")
+                or row["record_sha256"] != task.get("record_sha256", record.get("record_sha256"))
+                or row["draft_sha256"] != task.get("draft_sha256", fingerprint(draft))):
+            expired.add(pair)
+            issues.append(f"处置已过期 [{task_id}/{risk_id}]")
+            continue
+        counts[row["reviewer_role"]] += 1
+        accepted.append(row)
+        if row["outcome"] != "unresolved":
+            done.add(pair)
+    unresolved = expected - done
+    for task_id, risk_id in sorted(unresolved - expired):
+        issues.append(f"处置缺失或未结 [{task_id}/{risk_id}]")
+    return {
+        "valid": not issues, "issues": issues, "unresolved_risk_ids": sorted({risk for _, risk in unresolved}),
+        "expired_risk_ids": sorted({risk for _, risk in expired}), "role_counts": counts,
+        "entries_sha256": fingerprint(sorted(accepted, key=lambda row: (row["task_id"], row["risk_id"]))),
+    }
+
+
+_APPENDIX_START = "<!-- patent-batch-appendix:start -->"
+_APPENDIX_END = "<!-- patent-batch-appendix:end -->"
+_APPENDIX_CELL_ESCAPES = {
+    ord(char): f"&#{ord(char)};" for char in "\\|[]()*_`~!#\r\n\t"
+}
+
+
+def _appendix_cell(value: object) -> str:
+    text = "—" if value is None or value == "" else str(value)
+    return escape(text, quote=True).translate(_APPENDIX_CELL_ESCAPES)
+
+
+def _appendix_row(values) -> str:
+    return "| " + " | ".join(map(_appendix_cell, values)) + " |"
+
+
+def _appendix_tables(snapshot: dict) -> list[tuple[str, tuple, list]]:
+    technical = []
+    identities = []
+    for task in snapshot["technical_tasks"]:
+        task_id = task["task_id"]
+        plan, checked, draft = task.get("plan") or {}, task.get("card_check") or {}, task.get("draft") or {}
+        defects = list(dict.fromkeys(
+            [item["id"] for item in plan.get("all_defects", [])]
+            + [item["defect_id"] for item in draft.get("anomaly_responses", [])]
+        ))
+        facts = checked.get("fact_ids", [])
+        fact_range = facts[0] if len(facts) == 1 else (f"{facts[0]}–{facts[-1]}" if facts else "")
+        levels = {item["evidence_level"] for item in draft.get("claimed_effects", [])}
+        technical.append((task_id, (
+            task["seq"], task["publication"], task["version"], task["title"], task["biblio"].get("filing_date"),
+            checked.get("claim_count", plan.get("claim_count")), checked.get("reading_coverage"),
+            checked.get("source_integrity"), "、".join(defects),
+            "、".join(level for level in CARD_EVIDENCE_LEVELS if level in levels),
+            fact_range, checked.get("conclusion_scope_status"),
+        )))
+        for fact in plan.get("identity_facts", []):
+            identities.append((None, (
+                fact["fact_id"], fact["table_pub"], task["version"], fact["embedded_publication"],
+                fact["application_number"], fact["filing_date_table"], fact["filing_date_embedded"],
+                fact["parent_application"], fact["parent_filing_date"], fact["conflict_type"], fact["detail"],
+            )))
+    designs = [
+        (task["task_id"], (task["seq"], task["publication"], task["version"], task["title"],
+                           task["biblio"].get("applicant"), task["biblio"].get("filing_date")))
+        for task in snapshot["design_tasks"]
+    ]
+    sources = [
+        (None, (Path(issue["path"]).name if _text_value(issue.get("path")) else None,
+                issue.get("sheet"), issue.get("row"),
+                "未映射组" if issue.get("row") == 0 else issue.get("code"),
+                issue.get("detail")))
+        for issue in snapshot["source_issues"]
+    ]
+    return [
+        ("技术件逐件索引", ("序号", "公开号", "版次", "标题", "申请日", "权项数", "阅读覆盖", "原件完整性",
+                           "异常 ID", "证据等级", "事实 ID 范围", "结论范围"), technical),
+        ("HK/WO 有向身份与日期冲突对照",
+         ("事实 ID", "表内公开号", "版次", "内嵌公开号", "申请号", "表内申请日", "内嵌申请日",
+          "母案申请号", "母案申请日", "冲突类型", "事实说明"), identities),
+        ("外观设计另列", ("序号", "公开号", "版次", "标题", "申请人", "申请日"), designs),
+        ("源表错行与未映射组", ("源文件", "工作表", "行号", "问题类型", "说明"), sources),
+    ]
+
+
+def _render_appendix(tables: list[tuple[str, tuple, list]]) -> str:
+    lines = [_APPENDIX_START, ""]
+    for label, columns, rows in tables:
+        lines.extend((f"### {label}", "", _appendix_row(columns), _appendix_row(["---"] * len(columns))))
+        lines.extend(_appendix_row(values) for _, values in rows)
+        lines.append("")
+    lines.append(_APPENDIX_END)
+    return "\n".join(lines) + "\n"
+
+
+def render_batch_appendix(snapshot: dict) -> str:
+    """Render the unique Markdown appendix from an ordered, verified snapshot."""
+    return _render_appendix(_appendix_tables(snapshot))
+
+
+_REPORT_NOTE_HEADING = re.compile(r"(?:#{1,6}[ \t]+)?(?:《核查范围附注》|核查范围附注)(?:[ \t]+#+)?[ \t]*")
+_REPORT_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_REPORT_LINK_START = re.compile(r"(!?)\[([^\]\n]*)\]\(")
+_REPORT_LINK_DEF = re.compile(r"^[ \t]*\[[^\]\n]+\]:[^\n]*(?:\n[ \t]+[^\n]+)*", re.MULTILINE)
+_REPORT_REF_LINK = re.compile(r"(!?)\[([^\]\n]*)\]\[([^\]\n]*)\]")
+_REPORT_RAW_HTML = re.compile(r"<(?:/?[A-Za-z][\w:-]*(?=[\s/>]|\Z)|[!?])")
+_REPORT_CONTAINER = re.compile(r"^[ \t]*(?:>[ \t]?|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)")
+_REPORT_QUOTE_PREFIX = re.compile(r"^ {0,3}>[ \t]?")
+_REPORT_LIST_PREFIX = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])([ \t]+)")
+_REPORT_TABLE_PIPE = re.compile(r"(?<!\\)(?:\\\\)*\|")
+_REPORT_TABLE_STOP = re.compile(r"^ {0,3}(?:#{1,6}(?:\s|$)|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$)")
+_REPORT_ENTITY = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+_REPORT_HEADING = re.compile(r"^(?:#{1,6}(?:\s|$)|[-=_]{2,}$)")
+_REPORT_QUOTE = re.compile(r"“([^”]*)”")
+_REPORT_FACT = re.compile(r"(?<![A-Z0-9])F(?:0[1-9]|[1-9][0-9]+)(?![A-Z0-9])", re.IGNORECASE | re.ASCII)
+_REPORT_SECTION = re.compile(r"\bS_(?:PREAMBLE|FIELD|BG|SUMMARY|DRAWINGS|IMPL|BODY)#[0-9]+", re.IGNORECASE)
+_REPORT_CLAIM_JOIN = rf"(?:{_REFERENCE_JOIN}|与)"
+_REPORT_CLAIM_TERMS = rf"(?P<terms>{_REFERENCE_TERM}(?:{_REPORT_CLAIM_JOIN}\s*{_REFERENCE_TERM})*)"
+_REPORT_CLAIM = re.compile(
+    rf"(?:权\s*利\s*要\s*求|权\s*项|权|\bclaims?\s+)\s*{_REPORT_CLAIM_TERMS}|(?P<ordinal>\bC#[0-9]{{1,12}})",
+    re.IGNORECASE,
+)
+_REPORT_SHORTHAND = re.compile(r"[ \t]*[/\-—–][ \t]*(?P<suffix>[0-9]{1,16}(?:[A-Z][0-9]?)?)(?![A-Z0-9])",
+                               re.IGNORECASE)
+_REPORT_ALL = re.compile(
+    r"(?:全(?:部|文|量)?\s*覆盖|覆盖(?:全部|所有)(?:技术|文献|专利|各)?|逐件(?:在|纳入|进入)正文|"
+    r"(?:正文\s*[:=]|覆盖(?:率)?\s*(?:达(?:到)?|为|是|[:=])?)\s*100(?:\.0+)?\s*%|"
+    r"100(?:\.0+)?\s*%\s*(?:的\s*)?覆盖|"
+    r"all\s+(?:technical\s+)?(?:documents?|patents?)\s+(?:are\s+)?covered)", re.IGNORECASE,
+)
+_REPORT_EQUAL_COUNT = re.compile(r"(?<![0-9/])([0-9]{1,9})\s*/\s*([0-9]{1,9})(?![0-9/])")
+_REPORT_FULL_NEGATION = re.compile(
+    r"(?:未(?:曾|能)?(?:实现|达到|做到|完成)?|尚未|非|并非|不是|没有|不(?:算|能|是|构成|代表)|no|not)"
+    r"\s*(?:(?:本报告|已|正文|全文|实现|达到|做到|完成|全覆盖|覆盖率?|为|是)\s*)*"
+    r"(?:[:=]?\s*100(?:\.0+)?\s*%\s*)?(?:[:=(]\s*)?$", re.IGNORECASE,
+)
+_REPORT_IDENTITY_LABEL = re.compile(
+    r"(?:(?P<table>表[内中]|表格|源表|原表)|(?P<embedded>(?:说明书(?:首部|首页|内)?的?)?内嵌|正文))"
+    r"(?:标注的?|所列的?|的)?\s*(?:公开\s*(?:\(公告\))?\s*号|公告号|号)"
+    r"[\s为是:=()\[\]【】]*",
+)
+_REPORT_IDENTITY_DIRECTION = re.compile(r"表[内中]|表格|源表|原表|内嵌|正文")
+_REPORT_IDENTITY_COMBINED = re.compile(
+    r"(?:表[内中]|表格|源表|原表)\s*(?:和|与|及|、)\s*(?:内嵌|正文)"
+    r"|(?:内嵌|正文)\s*(?:和|与|及|、)\s*(?:表[内中]|表格|源表|原表)",
+)
+_REPORT_IDENTITY_REFERENCE = re.compile(r"(?:见|参见|参照)\s*附录(?:对照表)?\s*(ID\d+)", re.IGNORECASE)
+_REPORT_MACHINE_HOST = re.compile(r"(?<![a-z0-9_])(?:formal_ready|host_verified)\s*[:=]\s*true(?![a-z0-9_])",
+                                  re.IGNORECASE)
+_REPORT_MACHINE_LOCAL = re.compile(r"(?<![a-z0-9_])formal_ready\s*[:=]\s*false(?![a-z0-9_])", re.IGNORECASE)
+_REPORT_FALSE_HOST = re.compile(
+    r"通过(?:了)?\s*宿主(?:正式)?(?:验收|核验)|宿主(?:正式)?(?:验收|核验)(?:已经|已)?通过|"
+    r"(?:完成|通过|进行|执行|开展)(?:了)?\s*(?:宿主)?(?:正式)?(?:独立)?盲核|"
+    r"(?:独立)?盲核(?:已经|已)?(?:完成|通过)|已经?(?:进行|完成)?(?:独立)?盲核|"
+    r"(?:独立)?盲核\s*(?:[:=]|共|完成|实际|\s)*[1-9][0-9]*\s*(?:件|篇|次)?|"
+    r"(?:host\s*verification\s*passed|independent\s*blind\s*review\s*completed)", re.IGNORECASE,
+)
+_REPORT_NEGATED = re.compile(
+    r"(?:未曾|从未|未|没有|尚无|并无|不能|不曾|不代表|不等于|无|并非|非|不是)(?:能|有|获|获得|声称|声明|表示|"
+    r"已经|已|经|满足|任何|证据|表明|证明|进行|执行|开展|通过|完成|宿主|正式|独立|盲核|验收|核验|\s)*$"
+    r"|(?<![a-z])(?:no|not|never)\s*(?:been\s*|yet\s*)?$", re.IGNORECASE,
+)
+
+
+def _report_without_format_chars(text: str) -> str:
+    return "".join(char for char in text if unicodedata.category(char) != "Cf")
+
+
+def _decode_body_text(raw: str) -> str:
+    return unicodedata.normalize("NFKC", _report_without_format_chars(unescape(raw)))
+
+
+def _report_emphasis(text: str) -> str:
+    text = re.sub(r"\*+|__+|`+|~{2,}", "", text)
+    return re.sub(r"(?<![A-Za-z0-9_])_(?![\s_])([^\n]+?)(?<![\s_])_(?![A-Za-z0-9_])", r"\1", text)
+
+
+def _report_unwrap(line: str) -> str:
+    while match := _REPORT_CONTAINER.match(line):
+        line = line[match.end():]
+    return line
+
+
+def _report_unquote(line: str) -> tuple[int, str]:
+    depth = 0
+    while quote := _REPORT_QUOTE_PREFIX.match(line):
+        depth += 1
+        line = line[quote.end():]
+    return depth, line
+
+
+def _report_indented(line: str) -> bool:
+    while line:
+        indent = re.match(r"[ \t]*", line)
+        if indent and len(indent[0].expandtabs(4)) >= 4 and line.strip():
+            return True
+        if quote := _REPORT_QUOTE_PREFIX.match(line):
+            line = line[quote.end():]
+        elif item := _REPORT_LIST_PREFIX.match(line):
+            marker_width = len(line[:item.start(1)].expandtabs(4))
+            if len(item[0].expandtabs(4)) - marker_width >= 5:
+                return True
+            line = line[item.end():]
+        else:
+            break
+    return False
+
+
+def _report_table_cells(line: str) -> list[str]:
+    body = line.strip()
+    pipes = [match.end() - 1 for match in _REPORT_TABLE_PIPE.finditer(body)]
+    if not pipes:
+        return []
+    cells = [body[left + 1:right] for left, right in pairwise([-1, *pipes, len(body)])]
+    return cells[int(not cells[0]):len(cells) - int(not cells[-1])]
+
+
+def _report_table_lines(lines: list[str]) -> set[int]:
+    tables: set[int] = set()
+    for index, (header, delimiter) in enumerate(pairwise(lines)):
+        if index in tables:
+            continue
+        depth, header_text = _report_unquote(header)
+        separator_depth, separator_text = _report_unquote(delimiter)
+        item = _REPORT_LIST_PREFIX.match(header_text)
+        if (separator_depth != depth or _REPORT_LIST_PREFIX.match(separator_text)
+                or item and len(separator_text) - len(separator_text.lstrip(" ")) < item.end()):
+            continue
+        if item:
+            header_text = header_text[item.end():]
+        if _REPORT_TABLE_STOP.match(header_text):
+            continue
+        cells = _report_table_cells(header_text)
+        separators = _report_table_cells(separator_text)
+        if not cells or len(cells) != len(separators) or not all(
+                re.fullmatch(r":?-+:?", cell.strip()) for cell in separators):
+            continue
+        tables.update((index, index + 1))
+        for row in range(index + 2, len(lines)):
+            row_depth, row_text = _report_unquote(lines[row])
+            if (not row_text.strip() or row_depth != depth or _REPORT_LIST_PREFIX.match(row_text)
+                    or _REPORT_TABLE_STOP.match(row_text)):
+                break
+            tables.add(row)
+    return tables
+
+
+def _report_setext_lines(lines: list[str]) -> set[int]:
+    result = set()
+    table_lines = _report_table_lines(lines)
+    paragraph_start = 0
+    for index, (line, underline) in enumerate(pairwise(lines)):
+        content = _report_unwrap(line).strip()
+        if not content or _REPORT_HEADING.match(content) or index in table_lines:
+            paragraph_start = index + 1
+        elif re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", _report_unwrap(underline)):
+            result.update(range(paragraph_start, index + 2))
+            paragraph_start = index + 2
+    return result
+
+
+def _body_publications(value: str) -> list[str]:
+    return _publication_mentions(_decode_body_text(value))
+
+
+def _strip_inline_links(text: str) -> tuple[str, list[str]]:
+    visible = []
+    hidden = []
+    end = 0
+    for match in _REPORT_LINK_START.finditer(text):
+        if match.start() < end:
+            continue
+        depth = 1
+        for token in re.finditer(r"[\x5c][^\n]|[()\n]", text[match.end():]):
+            if token[0] == "\n":
+                break
+            if token[0] == "(":
+                depth += 1
+            elif token[0] == ")":
+                depth -= 1
+                if depth == 0:
+                    visible.append(text[end:match.start()])
+                    if not match[1]:
+                        visible.append(match[2])
+                    end = match.end() + token.end()
+                    hidden.append(text[match.start() if match[1] else match.end():end - 1])
+                    break
+    visible.append(text[end:])
+    return "".join(visible), hidden
+
+
+class _ReportProjection(NamedTuple):
+    text: str
+    hidden_publications: list[str]
+    unsupported_structure: bool
+    broken_markup: bool
+
+
+def _visible_report(body: str) -> _ReportProjection:
+    """Accept a narrow Markdown subset and retain only display text for assertions."""
+    hidden: list[str] = []
+    visible: list[str] = []
+    fence = ""
+    comment_open = False
+    pending_line = ""
+    decoded = unescape(body)
+    scan = _report_without_format_chars(decoded)
+    unsupported = ("<!--" in scan or "-->" in scan or decoded != body or scan != decoded
+                   or _REPORT_ENTITY.search(body) is not None)
+    for line in scan.splitlines():
+        indented = not fence and not comment_open and _report_indented(line)
+        marker = _REPORT_FENCE.match(_report_unwrap(line)) if not (comment_open or indented) else None
+        if fence:
+            hidden.append(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            hidden.append(line)
+            visible.append("")
+            continue
+        if indented:
+            unsupported = True
+            hidden.append(line)
+            visible.append("")
+            continue
+        remainder = line
+        parts = []
+        while comment_open or "<!--" in remainder:
+            if not comment_open:
+                before, _, remainder = remainder.partition("<!--")
+                parts.append(before)
+            region, end, remainder = remainder.partition("-->")
+            hidden.append(region)
+            comment_open = not end
+            if comment_open:
+                break
+        parts.append(remainder)
+        pending_line += "".join(parts)
+        if not comment_open:
+            visible.append(pending_line)
+            pending_line = ""
+    if pending_line:
+        visible.append(pending_line)
+    setext = _report_setext_lines(visible)
+    unsupported |= bool(setext)
+    text = "\n".join(visible)
+    definitions = [match[0] for match in _REPORT_LINK_DEF.finditer(text)]
+    hidden.extend(definitions)
+    labels = {definition.lstrip().partition("]:")[0][1:].strip().casefold() for definition in definitions}
+    text = _REPORT_LINK_DEF.sub("\n", text)
+    text, link_targets = _strip_inline_links(text)
+    hidden.extend(link_targets)
+
+    def resolve_reference(match):
+        if (match[3] or match[2]).strip().casefold() not in labels:
+            return match[0]
+        hidden.append(match[0] if match[1] else match[3])
+        return "" if match[1] else match[2]
+
+    text = _REPORT_REF_LINK.sub(resolve_reference, text)
+    malformed_link = re.search(r"\]\(", text)
+    markup = _REPORT_RAW_HTML.search(text)
+    unsupported |= markup is not None
+    boundary = min((match.start() for match in (malformed_link, markup) if match), default=None)
+    if boundary is not None:
+        # Raw HTML is outside the supported subset. Its content cannot count, even when a tag is unclosed.
+        hidden.append(text[boundary:])
+        text = text[:boundary]
+    return _ReportProjection(
+        text, [mention for region in hidden for mention in _body_publications(region)],
+        unsupported, bool(fence or boundary is not None),
+    )
+
+
+def _split_batch_report(report: str) -> tuple[str, str, str, bool, list[str]]:
+    lines = report.split("\n")
+    start_lines = [index for index, line in enumerate(lines) if line == _APPENDIX_START]
+    end_lines = [index for index, line in enumerate(lines) if line == _APPENDIX_END]
+    issues = []
+    headings = [index for index, line in enumerate(lines) if _REPORT_NOTE_HEADING.fullmatch(line)]
+    if len(start_lines) != 1 or len(end_lines) != 1 or report.count(_APPENDIX_START) != 1 or report.count(_APPENDIX_END) != 1:
+        issues.append("appendix_boundary_invalid")
+    elif start_lines[0] >= end_lines[0]:
+        issues.append("appendix_boundary_reversed")
+    if issues:
+        before = min(start_lines + end_lines + headings, default=len(lines))
+        return "\n".join(lines[:before]), "", "", False, issues
+
+    start, end = start_lines[0], end_lines[0]
+    prefix = "\n".join(lines[:start])
+    appendix = "\n".join(lines[start:end + 1]) + "\n"
+    note_heading_valid = (len(headings) == 1 and headings[0] > end
+                          and not any(line.strip() for line in lines[end + 1:headings[0]]))
+    note_start = headings[0] + 1 if note_heading_valid else end + 1
+    return prefix, appendix, "\n".join(lines[note_start:]).rstrip("\n"), note_heading_valid, issues
+
+
+def _appendix_coverage(appendix: str, tables: list[tuple[str, tuple, list]]) -> set[str]:
+    """Credit only canonical rows at their canonical positions in the appropriate table."""
+    covered = set()
+    lines = appendix.splitlines()
+    for label, columns, rows in tables:
+        heading = f"### {label}"
+        if lines.count(heading) != 1:
+            continue
+        start = lines.index(heading) + 2
+        if lines[start:start + 2] != [_appendix_row(columns), _appendix_row(["---"] * len(columns))]:
+            continue
+        for index, (identity, values) in enumerate(rows, start=start + 2):
+            if identity and index < len(lines) and lines[index] == _appendix_row(values):
+                covered.add(identity)
+    return covered
+
+
+def _report_body_units(text: str) -> list[tuple[str, bool]]:
+    units: list[tuple[str, bool]] = []
+    running = []
+    lines = text.splitlines()
+    setext = _report_setext_lines(lines)
+    running_depth = 0
+    for index, line in enumerate(lines):
+        depth, quoted_text = _report_unquote(line)
+        stripped = _report_unwrap(line).strip()
+        heading = index in setext or _REPORT_HEADING.match(stripped)
+        list_item = _REPORT_LIST_PREFIX.match(quoted_text)
+        if running and (not stripped or heading or list_item or depth > running_depth or stripped.startswith("|")):
+            units.append((" ".join(running), False))
+            running.clear()
+        if stripped:
+            stripped = "".join(part if offset % 2 else _report_emphasis(part)
+                               for offset, part in enumerate(re.split(r"(“[^”]*”)", stripped)))
+            if heading or stripped.startswith("|"):
+                units.append((stripped, bool(heading)))
+            else:
+                if not running:
+                    running_depth = depth
+                running.append(stripped)
+    if running:
+        units.append((" ".join(running), False))
+    return units
+
+
+def _report_ranges(task: dict, loc: str) -> tuple[str, list[list[int]]]:
+    return _fact_intervals(task.get("plan") or {"claims": [], "sections": []}, loc)
+
+
+def _report_quote_ok(task: dict, locator: tuple, quote: str) -> bool:
+    def normal(value: str) -> str:
+        # Normalize layout only; technical symbols and the words within the excerpt stay intact.
+        return re.sub(r"\s+", "", value)
+
+    content = normal(quote)
+    if not content:
+        return False
+    kind, key, field, ranges = locator
+    source = _card_source(task["record"], field)
+    if kind == "fact":
+        fact = next((item for item in task["draft"]["facts"] if item["fact_id"] == key), None)
+        if fact is None or content not in normal(fact["quote"]):
+            return False
+        ranges = [fact["quote_span"]]
+    if len(ranges) != 1:
+        return False
+    left, right = ranges[0]
+    original = normal(source[left:right])
+    prefix = normal(source[max(0, left - 12):left])
+    offset = original.find(content)
+    while offset >= 0:
+        before = (prefix + original[:offset])[-16:]
+        if not re.search(
+            r"(?:未曾|并未|未|非|无|没有|不得|不能|不(?:是|会|能|得)?|never|not)(?:与|将|对|向|在|被|予以)?$",
+            before, re.IGNORECASE,
+        ):
+            return True
+        offset = original.find(content, offset + 1)
+    return False
+
+
+def _report_locators(segment: str, task: dict, stats: dict, issues: list[str]) -> list[tuple]:
+    locators = []
+    plan = task.get("plan") or {"claims": [], "sections": []}
+    facts = {row["fact_id"]: row for row in (task.get("draft") or {}).get("facts", [])}
+    for match in _REPORT_FACT.finditer(segment):
+        fact_id = match[0].upper()
+        if fact_id not in facts:
+            issues.append(f"unknown_fact_id [{task['task_id']}/{fact_id}]")
+            continue
+        field, ranges = _report_ranges(task, facts[fact_id]["loc"])
+        locators.append((match.end(), ("fact", fact_id, field, ranges)))
+    for match in _REPORT_SECTION.finditer(segment):
+        key = match[0].upper()
+        field, ranges = _report_ranges(task, key)
+        if not ranges:
+            issues.append(f"unknown_section_id [{task['task_id']}/{key}]")
+            continue
+        locators.append((match.end(), ("section", key, field, ranges)))
+    available = {claim["number"] for claim in plan["claims"] if claim["number"] is not None}
+    for match in _REPORT_CLAIM.finditer(segment):
+        if match["ordinal"]:
+            ranges = [claim["span"] for claim in _claim_location(match["ordinal"], plan["claims"])]
+            size = bool(ranges)
+        else:
+            references = _expanded_claim_numbers(match["terms"], available, join_pattern=_REPORT_CLAIM_JOIN)
+            size = len(references or ())
+            ranges = [claim["span"] for claim in plan["claims"] if references and claim["number"] in references]
+        if size:
+            stats["checked_claim_refs"] += size
+            locators.append((match.end(), ("claim", match[0], "claims", ranges)))
+        else:
+            issues.append(f"unknown_claim_reference [{task['task_id']}/{match[0].strip()}]")
+    return sorted(locators)
+
+
+def _report_analysis(segment: str, task: dict, stats: dict, issues: list[str]) -> bool:
+    # The prose and references are checked outside the quoted text.
+    rendered = _REPORT_QUOTE.sub(lambda match: " " * len(match[0]), segment).translate(_CLAIM_LAYOUT)
+    locators = _report_locators(rendered, task, stats, issues)
+    last = None
+    for match in _REPORT_QUOTE.finditer(segment):
+        preceding = [locator for end, locator in locators if end <= match.start()]
+        locator = preceding[-1] if preceding else (locators[0][1] if len(locators) == 1 else None)
+        if locator and _report_quote_ok(task, locator, match[1]):
+            stats["checked_quotes"] += 1
+        else:
+            issues.append(f"quote_mismatch [{task['task_id']}]")
+        last = match
+    unquoted = segment if last is None else _REPORT_QUOTE.sub("", segment)
+    if "“" in unquoted or "”" in unquoted:
+        issues.append(f"quote_boundary_invalid [{task['task_id']}]")
+    if not locators:
+        return False
+    prose = _REPORT_CLAIM.sub("", _REPORT_SECTION.sub("", _REPORT_FACT.sub("", rendered)))
+    title = task["title"]
+    if title:
+        prose = prose.replace(_decode_body_text(title), "")
+    prose = re.sub(r"(?:原文(?:记载|显示|说明|证明)|如上|下述|如下|见附录|见原文|相关内容|技术方案|"
+                   r"具有特点|可以参考|值得关注|较为重要|存在差异|效果较好|实质分析|本件|该专利)", "", prose)
+    prose_terms = _reading_terms(prose)
+    if not _is_substantive(prose, title, minimum=5) or not prose_terms:
+        return False
+    # Ground the analysis in at least one cited fact or source range.
+    for _, (kind, identity, field, ranges) in locators:
+        if kind == "fact":
+            relevant = [
+                fact["statement"] + " " + fact["quote"] for fact in task["draft"]["facts"] if fact["fact_id"] == identity
+            ]
+        else:
+            source = _card_source(task["record"], field)
+            relevant = [source[left:right] for left, right in ranges]
+        if any(prose_terms & _reading_terms(piece) for piece in relevant):
+            return True
+    return False
+
+
+def _report_identity_direction(units: list[str], pairs: set[tuple[str, str]],
+                               fact_references: set[tuple[str, str]]) -> list[str]:
+    conflict_publications = {publication for pair in pairs if pair[0] != pair[1] for publication in pair}
+    conflict_publications.update(table for table, _ in fact_references)
+    issues = []
+    for unit in units:
+        text = _report_emphasis(_decode_body_text(_REPORT_QUOTE.sub("", unit)))
+        combined_direction = False
+        for sentence in re.split(r"[。！？!?；;\n]", text):
+            mentions = [_normalized_finding(match[0]) for match in _PUBLICATION_MENTION.finditer(sentence)]
+            combined_direction |= _REPORT_IDENTITY_COMBINED.search(sentence) is not None
+            if not (conflict_publications.intersection(mentions)
+                    and (combined_direction or _REPORT_IDENTITY_DIRECTION.search(sentence))):
+                continue
+            labels = list(_REPORT_IDENTITY_LABEL.finditer(sentence))
+            references = [match[1].upper() for match in _REPORT_IDENTITY_REFERENCE.finditer(sentence)]
+            if (not labels and len(mentions) == len(references) == 1
+                    and (mentions[0], references[0]) in fact_references):
+                continue
+            assignments = {}
+            for label in labels:
+                publication = _PUBLICATION_MENTION.match(sentence, label.end())
+                if publication and label.lastgroup not in assignments:
+                    assignments[label.lastgroup] = _normalized_finding(publication[0])
+            if (len(labels) != 2 or assignments.keys() != {"table", "embedded"}
+                    or Counter(mentions) != Counter(assignments.values())):
+                issues.append("ambiguous_identity_direction")
+            elif (assignments["table"], assignments["embedded"]) not in pairs:
+                issues.append("identity_direction_mismatch")
+            combined_direction = False
+    return issues
+
+
+def _record_unbound_references(text: str, issues: list[str], *, ambiguous: bool = False) -> None:
+    state = "ambiguous" if ambiguous else "unbound"
+    references = _REPORT_QUOTE.sub("", text).translate(_CLAIM_LAYOUT)
+    if _REPORT_CLAIM.search(references):
+        issues.append(f"{state}_claim_reference")
+    if _REPORT_FACT.search(references):
+        issues.append(f"{state}_fact_id")
+    if "“" in text or "”" in text:
+        issues.append(f"{state}_quote")
+
+
+def _report_assertion_clauses(visible: str):
+    normalized = _report_emphasis(_decode_body_text(visible))
+    for clause in re.split(r"[。；;，,！？!?]|\n[ \t]*\n+|但是|然而|却", normalized):
+        yield clause
+        compact = re.sub(r"\s+", "", clause)
+        if compact != clause:
+            yield compact
+
+
+def _asserts_body_full_coverage(visible: str) -> bool:
+    for clause in _report_assertion_clauses(visible):
+        assertions = list(_REPORT_ALL.finditer(clause))
+        if bare := re.fullmatch(r"[# \t]*(?:正文\s*)?100(?:\.0+)?\s*%[ \t]*", clause):
+            assertions.append(bare)
+        assertions.extend(match for match in _REPORT_EQUAL_COUNT.finditer(clause)
+                          if 0 < int(match[1]) == int(match[2]))
+        if any(not _REPORT_FULL_NEGATION.search(clause[max(0, match.start() - 120):match.start()]) for match in assertions):
+            return True
+    return False
+
+
+def _report_body_check(projection: _ReportProjection, technical: list[dict],
+                       designs: list[dict]) -> tuple[set[str], dict, dict]:
+    body_issues: list[str] = []
+    reference_issues: list[str] = []
+    stats = {"checked_claim_refs": 0, "checked_quotes": 0}
+    visible = projection.text
+    if projection.hidden_publications:
+        body_issues.append("hidden_publication")
+    if projection.unsupported_structure:
+        body_issues.append("unsupported_markdown_structure")
+    if projection.broken_markup:
+        body_issues.append("unsupported_body_markup")
+    by_pub = {_normalized_finding(task["publication"]): task for task in technical}
+    registered = {_normalized_finding(task["publication"]) for task in technical + designs}
+    identity_pairs = {
+        (_normalized_finding(fact["table_pub"]), _normalized_finding(fact["embedded_publication"]))
+        for task in technical for fact in (task.get("plan") or {}).get("identity_facts", [])
+        if fact["embedded_publication"]
+    }
+    identity_references = {
+        (_normalized_finding(fact["table_pub"]), fact["fact_id"].upper())
+        for task in technical for fact in (task.get("plan") or {}).get("identity_facts", [])
+    }
+    identity_only = {embedded for _, embedded in identity_pairs}
+    unknown = list(dict.fromkeys(
+        pub for pub in _body_publications(visible) if _normalized_finding(pub) not in registered | identity_only
+    ))
+    if unknown:
+        body_issues.append("unknown_or_versionless_publication")
+    shorthand = []
+    checked = set()
+    units = _report_body_units(visible)
+    body_issues.extend(_report_identity_direction([unit for unit, _ in units], identity_pairs, identity_references))
+    for unit, heading in units:
+        matching_text = _REPORT_QUOTE.sub(lambda match: " " * len(match[0]), unit).translate(_CLAIM_LAYOUT)
+        mentions = list(_PUBLICATION_MENTION.finditer(matching_text))
+        _record_unbound_references(unit[:mentions[0].start()] if mentions else unit, reference_issues)
+        for index, match in enumerate(mentions):
+            key = _normalized_finding(match[0])
+            end = mentions[index + 1].start() if index + 1 < len(mentions) else len(unit)
+            segment = unit[match.end():end]
+            abbreviated = _REPORT_SHORTHAND.match(matching_text, match.end())
+            if abbreviated:
+                suffix = _normalized_finding(abbreviated["suffix"])
+                candidates = [
+                    task["publication"] for candidate, task in by_pub.items()
+                    if candidate.startswith(key[:2]) and candidate.endswith(suffix)
+                ]
+                shorthand.append({"text": unit[match.start():abbreviated.end()], "candidates": candidates})
+                _record_unbound_references(segment, reference_issues, ambiguous=True)
+                continue
+            if (index > 0 and _normalized_finding(mentions[index - 1][0]) != key
+                    and re.fullmatch(r"[\s、,，;；()/与和及或]+", unit[mentions[index - 1].end():match.start()])):
+                _record_unbound_references(segment, reference_issues, ambiguous=True)
+            elif key in by_pub:
+                if _report_analysis(segment, by_pub[key], stats, reference_issues) and not heading:
+                    checked.add(by_pub[key]["task_id"])
+            else:
+                _record_unbound_references(segment, reference_issues)
+                if key in identity_only and key not in registered and (
+                    _REPORT_FACT.search(segment) or _REPORT_CLAIM.search(segment) or _REPORT_SECTION.search(segment)
+                ):
+                    body_issues.append("identity_publication_cannot_bind_technology")
+    if shorthand:
+        body_issues.append("publication_shorthand")
+    if not checked:
+        body_issues.append("no_substantive_body_coverage")
+    if len(checked) < len(technical) and _asserts_body_full_coverage(visible):
+        body_issues.append("false_body_full_coverage")
+    return checked, {
+        "issues": list(dict.fromkeys(body_issues)), "unknown_publications": unknown, "shorthand_diagnostics": shorthand,
+    }, {"issues": list(dict.fromkeys(reference_issues)), **stats}
+
+
+def _report_denominator(snapshot: dict) -> tuple[dict, bool]:
+    technical = snapshot["technical_tasks"]
+    designs = snapshot["design_tasks"]
+    rows = set()
+    unmapped = []
+    issues = []
+    for issue in snapshot["source_issues"]:
+        row = issue.get("row")
+        if type(row) is int and row > 0 and issue.get("code") in {"invalid_source_row", "identity_conflict"}:
+            rows.add((str(issue.get("path")), str(issue.get("sheet")), row))
+        elif type(row) is int and row == 0:
+            unmapped.append(issue)
+        else:
+            issues.append("unallocated_source_issue")
+    count, lower = snapshot.get("candidate_count"), snapshot.get("candidate_count_lower_bound")
+    known = snapshot.get("count_known")
+    expected = len(technical) + len(designs) + len(rows)
+    structural = (
+        type(known) is not bool or type(lower) is not int or lower < 0
+        or (count is not None and (type(count) is not int or count < 0)) or (known is True and count is None)
+        or snapshot.get("sources_verified", True) is not True
+    )
+    if structural:
+        issues.append("unverified_source_or_invalid_count")
+    if known is not True or unmapped:
+        issues.append("unknown_denominator")
+    if lower != expected or (known is True and count != expected):
+        issues.append("candidate_count_mismatch")
+    if snapshot.get("draft_mode") != "card" or snapshot.get("card_rules_version") != CARD_RULES_VERSION or not technical:
+        issues.append("card_mode_or_technical_scope_required")
+    return {
+        "issues": list(dict.fromkeys(issues)), "stats": {
+            "candidate_count": count, "candidate_count_lower_bound": lower, "count_known": known,
+            "technical_count": len(technical), "design_count": len(designs), "source_error_row_count": len(rows),
+            "unmapped_group_count": len(unmapped),
+        },
+    }, structural
+
+
+def _asserts_report_marker(text: str, *patterns: re.Pattern) -> bool:
+    for clause in _report_assertion_clauses(text):
+        for pattern in patterns:
+            if any(not _REPORT_NEGATED.search(clause[max(0, match.start() - 120):match.start()])
+                   for match in pattern.finditer(clause)):
+                return True
+    return False
+
+
+def _report_honesty(body: str, note: str, note_heading_valid: bool, complete: int, counts: dict, *,
+                    host_verified: bool) -> list[str]:
+    result = []
+    if not note_heading_valid or not 3 <= sum(bool(line.strip()) for line in note.splitlines()) <= 5:
+        result.append("invalid_scope_note")
+    projection = _visible_report(note)
+    if projection.unsupported_structure:
+        result.append("unsupported_markdown_structure")
+    if projection.hidden_publications or projection.broken_markup or projection.text != note:
+        result.append("invalid_scope_note_markup")
+    if not host_verified:
+        if any(_asserts_report_marker(value, _REPORT_FALSE_HOST, _REPORT_MACHINE_HOST)
+               for value in (body, projection.text)):
+            result.append("false_verification_claim")
+        if not _asserts_report_marker(projection.text, _REPORT_MACHINE_LOCAL):
+            result.append("missing_formal_ready_false")
+    text = _decode_body_text(projection.text)
+    read_counts = re.findall(r"本地[^\n。；;]{0,28}?(?:逐件)?(?:实读|精读|读完|阅读)\s*"
+                             r"(?:了|技术件|技术文献|共|[:：=]|\s)*([0-9]+)\s*(?:件|篇)", text)
+    if not read_counts or any(raw != str(complete) for raw in read_counts):
+        result.append("incorrect_local_read_count")
+    if not re.search(r"(?:图件|附图|图像)\s*(?:未核(?:验|查|实|对)?|未检查|未审阅|未审)|"
+                     r"(?:未核(?:验|查|实|对)?|未检查)\s*(?:图件|附图|图像)", text):
+        result.append("missing_figures_limit")
+    if not host_verified and not re.search(r"(?:无|未取得|未获得|没有)\s*宿主\s*(?:逐篇|强)?\s*隔离\s*(?:凭证|证明|回执)", text):
+        result.append("missing_host_limit")
+    for key, label in (
+        ("self_check", "自查"), ("coordinator_backcheck", "主控回查"), ("independent_review", "独立复核|独立审查|盲核"),
+    ):
+        numbers = re.findall(rf"(?:{key}|{label})\s*(?:[:=]|共|实际|累计|完成|\s)*([0-9]+)", text)
+        if not numbers or any(raw != str(counts[key]) for raw in numbers):
+            result.append(f"incorrect_role_count [{key}]")
+    return result
+
+
+def _report_snapshot_shape(value: object) -> bool:
+    if (not isinstance(value, dict) or not _text_value(value.get("run_id"))
+            or not isinstance(value.get("batch_sha256"), str) or not _HEX_SHA256.fullmatch(value["batch_sha256"])
+            or type(value.get("host_verified")) is not bool or type(value.get("card_rules_version")) is not int):
+        return False
+    for key in ("technical_tasks", "design_tasks", "source_issues", "cross_card_risks"):
+        if not isinstance(value.get(key), list) or any(not isinstance(row, dict) for row in value[key]):
+            return False
+    ids = set()
+    publications = set()
+    for task in value["technical_tasks"] + value["design_tasks"]:
+        if (not all(_text_value(task.get(key)) for key in ("task_id", "publication", "version"))
+                or not isinstance(task.get("title"), str) or not isinstance(task.get("biblio"), dict)
+                or type(task.get("seq")) is not int or task["seq"] < 1):
+            return False
+        publication = _normalized_finding(task["publication"])
+        kind = _PUBLICATION_KIND_SUFFIX.search(publication)
+        if (task["task_id"] in ids or publication in publications or not kind
+                or kind[0] != _normalized_finding(task["version"])):
+            return False
+        ids.add(task["task_id"])
+        publications.add(publication)
+    for task in value["technical_tasks"]:
+        if (not isinstance(task.get("record"), dict)
+                or any(task.get(key) is not None and not isinstance(task[key], dict)
+                       for key in ("draft", "plan", "card_check"))
+                or not isinstance(task.get("record_sha256"), str)
+                or not _HEX_SHA256.fullmatch(task["record_sha256"])
+                or (task.get("draft") is not None and (not isinstance(task.get("draft_sha256"), str)
+                                                       or not _HEX_SHA256.fullmatch(task["draft_sha256"])))):
+            return False
+    return True
+
+
+def verify_batch_report(
+    *, snapshot: dict, report_bytes: bytes, dispositions: object | None = None,
+    anchor_verified: bool = False, require_body_all_tech: bool = False,
+) -> dict:
+    """Verify a local report against a trusted snapshot without touching the filesystem."""
+    anchor = "externally_pinned" if anchor_verified is True else "current_sources_only"
+    dimensions: dict[str, dict] = {
+        "denominator": {"issues": [], "stats": {}},
+        "reading_coverage": {"issues": [], "unread_tasks": []},
+        "body_vs_appendix": {
+            "issues": [], "body_covered_tech": [], "body_missing_tech": [], "appendix_covered_tech": [],
+            "appendix_missing_tech": [], "appendix_covered_design": [], "appendix_missing_design": [],
+            "unknown_publications": [], "shorthand_diagnostics": [],
+        },
+        "claims_and_quotes": {"issues": [], "checked_claim_refs": 0, "checked_quotes": 0},
+        "anomalies_and_honesty": {"issues": [], "role_counts": dict.fromkeys(DISPOSITION_ROLES, 0)},
+    }
+    receipt: dict = {}
+    warnings: list[str] = []
+    structural = False
+    if not _report_snapshot_shape(snapshot):
+        dimensions["denominator"]["issues"].append("invalid_snapshot")
+        structural = True
+    else:
+        dimensions["denominator"], structural = _report_denominator(snapshot)
+        technical, designs = snapshot["technical_tasks"], snapshot["design_tasks"]
+        tech_ids = [task["task_id"] for task in technical]
+        design_ids = [task["task_id"] for task in designs]
+        unread = [task["task_id"] for task in technical if (
+            not task.get("draft") or not (task.get("card_check") or {}).get("valid")
+            or task["card_check"].get("reading_coverage") != "complete"
+        )]
+        dimensions["reading_coverage"] = {"issues": ["unread_technical_tasks"] if unread else [], "unread_tasks": unread}
+        body_check = dimensions["body_vs_appendix"]
+        body_check.update(body_missing_tech=tech_ids, appendix_missing_tech=tech_ids, appendix_missing_design=design_ids)
+        try:
+            report = report_bytes.decode("utf-8-sig").replace("\r\n", "\n")
+        except (AttributeError, UnicodeDecodeError):
+            report = ""
+        if not report or any(char in report for char in ("\x00", "\r")):
+            body_check["issues"].append("invalid_report_bytes")
+            structural = True
+        else:
+            body, appendix, note, note_heading_valid, boundary_issues = _split_batch_report(report)
+            tables = _appendix_tables(snapshot)
+            canonical_appendix = _render_appendix(tables)
+            in_appendix = _appendix_coverage(appendix, tables) if not boundary_issues else set()
+            projection = _visible_report(body)
+            in_body, body_results, dimensions["claims_and_quotes"] = _report_body_check(projection, technical, designs)
+            body_check.update(
+                **body_results,
+                body_covered_tech=[task_id for task_id in tech_ids if task_id in in_body],
+                body_missing_tech=[task_id for task_id in tech_ids if task_id not in in_body],
+                appendix_covered_tech=[task_id for task_id in tech_ids if task_id in in_appendix],
+                appendix_missing_tech=[task_id for task_id in tech_ids if task_id not in in_appendix],
+                appendix_covered_design=[task_id for task_id in design_ids if task_id in in_appendix],
+                appendix_missing_design=[task_id for task_id in design_ids if task_id not in in_appendix],
+            )
+            if "unsupported_body_markup" in body_results["issues"]:
+                in_appendix.clear()
+                body_check.update(appendix_covered_tech=[], appendix_missing_tech=tech_ids,
+                                  appendix_covered_design=[], appendix_missing_design=design_ids)
+            body_check["issues"].extend(boundary_issues)
+            if appendix != canonical_appendix:
+                body_check["issues"].append("appendix_mismatch")
+            if require_body_all_tech and body_check["body_missing_tech"]:
+                body_check["issues"].append("body_all_technical_required")
+            structural = structural or bool(boundary_issues)
+            if dispositions is not None and (
+                not isinstance(dispositions, list)
+                or any(not isinstance(row, dict) or row.keys() != _DISPOSITION_KEYS for row in dispositions)
+            ):
+                structural = True
+            if body_check["body_missing_tech"] and not require_body_all_tech:
+                warnings.append("body_partial_coverage")
+
+            task_by_id = {task["task_id"]: task for task in technical}
+            expected_risks = [*snapshot["cross_card_risks"]]
+            review_tasks = snapshot.get("review_plan", {}).get("tasks", {})
+            for task in technical:
+                task_id = task["task_id"]
+                if review_tasks.get(task_id, {}).get("selected") is True:
+                    expected_risks.append(_external_review_risk(task_id, _SELECTED_REVIEW_ITEM))
+                expected_risks.extend((task.get("card_check") or {}).get("risk_signals", []))
+                noted = {
+                    note["fact_id"] for note in (task.get("draft") or {}).get("identity_notes", [])
+                }
+                if any(fact["fact_id"] not in noted for fact in (task.get("plan") or {}).get("identity_facts", [])):
+                    dimensions["anomalies_and_honesty"]["issues"].append(
+                        f"undisposed_identity [{task['task_id']}]",
+                    )
+                for defect in (task.get("plan") or {}).get("all_defects", []):
+                    expected_risks.append({"task_id": task["task_id"], "risk_id": defect["id"]})
+                for row in (task.get("draft") or {}).get("anomaly_responses", []):
+                    if row.get("code") == "reader_found":
+                        expected_risks.append({"task_id": task["task_id"], "risk_id": row["defect_id"]})
+            disposition = validate_dispositions(
+                dispositions, tasks_by_id=task_by_id,
+                records_by_id={task_id: task["record"] for task_id, task in task_by_id.items()},
+                drafts_by_id={task_id: task["draft"] for task_id, task in task_by_id.items() if task.get("draft")},
+                expected_risks=expected_risks,
+            )
+            honesty = dimensions["anomalies_and_honesty"]
+            honesty["role_counts"] = disposition["role_counts"]
+            honesty["issues"].extend(disposition["issues"])
+            honesty["issues"].extend(_report_honesty(
+                projection.text, note, note_heading_valid, len(technical) - len(unread), honesty["role_counts"],
+                host_verified=snapshot["host_verified"],
+            ))
+            records = [
+                {key: task[key] for key in ("task_id", "record_sha256", "draft_sha256")}
+                for task in technical if task.get("draft") and _text_value(task.get("draft_sha256"))
+            ]
+            receipt = {
+                "records": records, "record_sha256_list": [row["record_sha256"] for row in records],
+                "draft_sha256_list": [row["draft_sha256"] for row in records],
+                "dispositions_sha256": disposition["entries_sha256"], "appendix_sha256": digest_bytes(appendix.encode()),
+                "report_sha256": digest_bytes(report_bytes), "batch_sha256": snapshot["batch_sha256"],
+                "run_id": snapshot["run_id"], "card_rules_version": CARD_RULES_VERSION, "role_counts": honesty["role_counts"],
+            }
+    blocking = []
+    for dimension in dimensions.values():
+        dimension["passed"] = not dimension["issues"]
+        blocking.extend(dimension["issues"])
+    can_issue = not structural and not blocking
+    tier = {"delivery_tier": "local_verified_report", "formal_ready": False, "scope_anchor_status": anchor}
+    return {
+        "can_issue": can_issue, "exit_code": 0 if can_issue else 2 if structural else 1, **tier,
+        "dimensions": dimensions, "blocking_issues": list(dict.fromkeys(blocking)), "warnings": warnings,
+        "receipt_payload": {**receipt, **tier} if can_issue else {},
+    }

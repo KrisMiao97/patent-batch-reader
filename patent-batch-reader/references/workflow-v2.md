@@ -38,7 +38,7 @@ v1 迁移保留 `legacy_status`、`legacy_review`、`migration.original_record`�
 
 专题行含 `topic_id/depends_on/dependencies_complete`（`depends_on` 为节点 ID 数组），可附答案及条件，可依赖 `topic/<专题>`。依赖未确认保持 false。节点不存在、循环、重复、不可建图的嵌套坏结构和反向或无效偏移退 2，不产快照。合法偏移但超文本边界的证据是不完整节点；可建图的过期记录保留问题节点并出快照退 1，均向直接、间接依赖传递待核。
 
-前后各保存不可覆盖快照。`impact` 对比内容和边，用新旧依赖并集查间接影响、来源删除与依赖移除；不完整单列 `uncertain`，未命中不等于无影响。派生文本/证据给 `recheck_locator`，分析/专题等给 `review_content`。只改提取先核原件与定位，保守依赖只作回查建议，不自动判语义错误或重置无关工作。
+前后保存不可覆盖快照。`impact` 用新旧依赖并集查来源删除、依赖移除及间接影响，不完整单列 `uncertain`。按 `recheck_locator` 回查位置，按 `review_content` 回查内容，保留无关进度。
 
 ## 检查点与恢复
 
@@ -50,7 +50,7 @@ v1 迁移保留 `legacy_status`、`legacy_review`、`migration.original_record`�
 
 用虚构邻篇和历史标记实测禁读，核目录、工具、无历史及 `worker-show --dispatch ID --json` 的 `.result.settings.runtime`。单篇包只含本件和续读位置，子会话仅交本篇草稿。从属项起句填 `parents`，其他明示跨项引用填 `references`，均列完整整数编号。
 
-经济复核有原件警示、计划实质问题或无法还原引用的技术件。标准另从正常件按 `(fingerprint([seed, task_id]), task_id)` 升序抽前 `(n+9)//10` 件。严格覆盖全部技术件。预登记与追加在抽后并入；可还原引用和普遍缺稿不触发加审。新版 `batch.json` 和 `complete.json` 锁定版本、模式、种子及预登记。
+经济必审原件警示、实质缺口或无法还原引用。标准另从正常件按 `(fingerprint([seed, task_id]), task_id)` 升序抽前 `(n+9)//10` 件。严格全审。抽样后并入登记；可还原引用或缺稿不加审。清单及完成标记锁定版本、策略、种子和预登记。
 
 [宿主接口](../scripts/dispatch_prompt.py) · [虚构正例](../tests/test_dispatch_prompt.py)。`verified_batch(run_id)` 从目录外批准记录与宿主事件重建 `protocol_version, published: false, scope, readers, reviews, controller`。JSON 指纹用 `fingerprint`，序点为同一事件序列正整数。范围锁定问题、纳入件、外观排除件及理由、角色档位与比较对。子回执绑定任务/运行/代次、源/篇/稿、主控、会话、运行、派单及 admitted runtime；隔离留探针指纹，初读绑本件包，复核绑盲读包、盲读及通过结果。主控绑范围、逐件回查及比较两侧有内容的原文码点引文。
 
@@ -58,4 +58,8 @@ v1 迁移保留 `legacy_status`、`legacy_review`、`migration.original_record`�
 
 协议 2 初读按清单串行，初读与复核给 `started`，隔离给 `no_tools: true`。各事件序点唯一。追加晚于本件初读完成，复核晚于登记并绑定 `registration_sha256`；盲读先于打开稿件。每件主控回查绑定初读和稿，入选件另绑通过的复核。未选件仅含任务号、初读与稿指纹、检查序点、结论和原文引文。比较绑定两侧最新回查指纹且在其后。部分回执可显示进度，正式验收覆盖全部应核件。
 
-协议 1 仅历史无策略全审，使用 `publish_once(..., write)`。协议 2 用 `publish_review_once(..., write)`，锁内把最新快照传给 `write(snapshot)`。`export_batch(运行目录, 输出路径, host=宿主)` 写前重建并比对清单、原件、登记、主控和目标路径。宿主持久记录发布意图与结果；重启核报告字节指纹，已写成不得重放。公开 CLI 只输出计划与阶段成果。
+协议 1 历史全审用 `publish_once(..., write)`。协议 2 用 `publish_review_once(..., write)`，锁内传最新快照给 `write(snapshot)`。`export_batch(运行目录, 输出路径, host=宿主)` 写前重建并核清单、原件、登记、主控、目标。持久记录发布意图和结果，重启按报告字节判定，已写成不重放。
+
+`card` 仅用于获准本机逐件读且无隔离或盲核要求时。五维终验可签 `local_verified_report`，附注须列隔离、实核计数及 `formal_ready: false`。要求隔离或盲核时走宿主正式验收。分核内容、运行记录和落盘指纹，先定源风险和抽样，再并稿件风险。
+
+修订用 `retired_fact_ids` 保存退役编号原位置，禁止复用。实测、仿真、残缺权项与抽审入选须凭主控回查或独立复核处置单销项。静态终验供协作防漏和防失实，语义由人工裁决。
