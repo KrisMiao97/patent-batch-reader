@@ -758,6 +758,11 @@ def build_batch(paths, run_id, *, schema=BATCH_SCHEMA, previous=(), strict_ident
 
 
 def _file_stamp(info):
+    if os.name == "nt":
+        # Windows path stats can add execute bits and expose creation time as ctime.
+        mode = info.st_mode & ~0o111
+        created_ns = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+        return (info.st_dev, info.st_ino, mode, info.st_nlink, info.st_size, info.st_mtime_ns, created_ns)
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
@@ -775,10 +780,13 @@ def _read_regular(path, limit):
     before = _regular_stamp(path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
-        if _file_stamp(os.fstat(stream.fileno())) != before:
+        opened = os.fstat(stream.fileno())
+        if _file_stamp(opened) != before:
             raise ValueError(f"文件身份在读取前变化：{path}")
         raw = stream.read(limit + 1)
-        if _file_stamp(os.fstat(stream.fileno())) != before or _regular_stamp(path) != before:
+        after = os.fstat(stream.fileno())
+        if (_file_stamp(after) != before or after.st_ctime_ns != opened.st_ctime_ns
+                or _regular_stamp(path) != before):
             raise ValueError(f"文件在读取过程中变化：{path}")
     if len(raw) > limit:
         raise ValueError(f"文件超出字节上限：{path}")
@@ -849,13 +857,13 @@ def _batch_lock(directory):
         import msvcrt
 
         lock_path = parent / ".reader-batch.lock"
-        if lock_path.exists():
-            _regular_stamp(lock_path)
+        before = _regular_stamp(lock_path) if lock_path.exists() else None
         from workflow_v2 import reject_reparse_ancestors
 
         reject_reparse_ancestors(lock_path)
         with lock_path.open("a+b") as stream:
-            if _file_stamp(os.fstat(stream.fileno())) != _regular_stamp(lock_path):
+            opened = _file_stamp(os.fstat(stream.fileno()))
+            if opened != _regular_stamp(lock_path) or (before is not None and opened != before):
                 raise ValueError("锁文件身份已变化")
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)

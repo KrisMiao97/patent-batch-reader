@@ -5,6 +5,7 @@ import importlib
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,8 @@ from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdo
 from io import StringIO
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "reader_tools.py"
 spec = importlib.util.spec_from_file_location("reader_tools", SCRIPT)
@@ -991,6 +993,208 @@ class CardBatchIntegrationTests(unittest.TestCase):
     def init_card(self, **kwargs):
         return reader.batch_init([self.source], self.run_dir, question="旁通孔机理", confirmed=True,
                                  **{"draft_mode": "card", **kwargs})
+
+    @contextmanager
+    def windows_files(self, *, birthtime_ns: int | None = 100):
+        """Keep fixture I/O native while giving the reader Windows stat results."""
+        creation_ns = 100 if birthtime_ns is None else birthtime_ns
+        lstat_native = Path.lstat
+        root = self.root
+
+        def windows_stat(info, mode, ctime_ns):
+            result = SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=mode,
+                                     st_nlink=info.st_nlink, st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                     st_ctime_ns=ctime_ns, st_file_attributes=getattr(info, "st_file_attributes", 0))
+            if birthtime_ns is not None:
+                result.st_birthtime_ns = birthtime_ns
+            return result
+
+        def lstat(path, *args, **kwargs):
+            info = lstat_native(path, *args, **kwargs)
+            if path.is_relative_to(root) and stat.S_ISREG(info.st_mode):
+                return windows_stat(info, info.st_mode | 0o111, creation_ns)
+            return info
+
+        class ReaderOS:
+            name = "nt"
+
+            def __getattr__(self, attribute):
+                return getattr(os, attribute)
+
+            def fstat(self, fd):
+                info = os.fstat(fd)
+                change_ns = creation_ns if birthtime_ns is None else 200
+                return windows_stat(info, info.st_mode & ~0o111, change_ns)
+
+        proxy = ReaderOS()
+        msvcrt = SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=Mock())
+        with (patch.object(reader, "os", proxy), patch.object(Path, "lstat", lstat),
+              patch.dict(sys.modules, {"msvcrt": msvcrt})):
+            yield proxy, msvcrt
+
+    def test_windows_card_init_and_source_verification(self):
+        with self.windows_files():
+            with patch.object(reader, "verify_batch_sources", wraps=reader.verify_batch_sources) as verify:
+                result = self.init_card()
+            verify.assert_called_once()
+            source_state = verify.call_args.kwargs["source_state"]
+            self.assertEqual(set(source_state), {self.source})
+            directory, ledger = reader.load_batch(self.run_dir)
+            self.assertEqual(directory, self.run_dir)
+            self.assertEqual(ledger["run_id"], result["run_id"])
+            self.assertEqual(ledger["draft_mode"], "card")
+            self.assertEqual([task["publication"] for task in ledger["tasks"]], [self.text[0]])
+            reader.verify_batch_sources(ledger, source_state=source_state)
+
+    def test_windows_default_slice_init_and_load(self):
+        with self.windows_files():
+            result = reader.batch_init([self.source], self.run_dir, question="旁通孔机理", confirmed=True)
+            directory, ledger = reader.load_batch(self.run_dir)
+            self.assertEqual(directory, self.run_dir)
+            self.assertEqual(ledger["run_id"], result["run_id"])
+            self.assertEqual(reader._batch_draft_mode(ledger), "slice")
+            self.assertEqual([task["publication"] for task in ledger["tasks"]], [self.text[0]])
+
+    def test_windows_read_rejects_identity_changes_before_read(self):
+        with self.windows_files() as (proxy, _):
+            with self.source.open("rb") as stream:
+                opened = proxy.fstat(stream.fileno())
+            changes = (
+                ("inode", {"st_ino": opened.st_ino + 1}),
+                ("creation time", {"st_birthtime_ns": opened.st_birthtime_ns + 1}),
+                ("file type", {"st_mode": stat.S_IFDIR | stat.S_IMODE(opened.st_mode)}),
+                ("write bits", {"st_mode": opened.st_mode ^ 0o222}),
+                ("link count", {"st_nlink": opened.st_nlink + 1}),
+            )
+            for label, fields in changes:
+                changed = SimpleNamespace(**(vars(opened) | fields))
+                with (self.subTest(label=label), patch.object(proxy, "fstat", return_value=changed),
+                      self.assertRaisesRegex(ValueError, "文件身份在读取前变化")):
+                    reader._read_regular(self.source, self.materials.MAX_BATCH_BYTES)
+
+    def test_windows_read_rejects_handle_changes_during_read(self):
+        with self.windows_files() as (proxy, _):
+            with self.source.open("rb") as stream:
+                opened = proxy.fstat(stream.fileno())
+            for field in ("st_ctime_ns", "st_mtime_ns", "st_size"):
+                after = SimpleNamespace(**vars(opened))
+                setattr(after, field, getattr(opened, field) + 1)
+                with (self.subTest(field=field), patch.object(proxy, "fstat", side_effect=[opened, after]),
+                      self.assertRaisesRegex(ValueError, "文件在读取过程中变化")):
+                    reader._read_regular(self.source, self.materials.MAX_BATCH_BYTES)
+
+    def test_windows_read_rejects_path_replacement_at_final_check(self):
+        with self.windows_files() as (proxy, _), patch.object(proxy, "fstat", wraps=proxy.fstat) as fstat:
+            lstat = Path.lstat
+
+            def replaced(path, *args, **kwargs):
+                info = lstat(path, *args, **kwargs)
+                if path == self.source and fstat.call_count == 2:
+                    return SimpleNamespace(**(vars(info) | {"st_ino": info.st_ino + 1}))
+                return info
+
+            with (patch.object(Path, "lstat", replaced),
+                  self.assertRaisesRegex(ValueError, "文件在读取过程中变化")):
+                reader._read_regular(self.source, self.materials.MAX_BATCH_BYTES)
+
+    def test_windows_card_publish_rejects_csv_rewritten_with_same_stamp(self):
+        original = self.source.read_bytes()
+        rewritten = original.replace(b"CN99000101A", b"CN99000102A", 1)
+        self.assertNotEqual(rewritten, original)
+        self.assertEqual(len(rewritten), len(original))
+        verify = reader.verify_batch_sources
+
+        def rewrite_then_verify(ledger, *, source_state):
+            original_digest, stamp = source_state[self.source]
+            self.assertEqual(original_digest, hashlib.sha256(original).hexdigest())
+            info = self.source.stat()
+            self.source.write_bytes(rewritten)
+            os.utime(self.source, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertEqual(reader._regular_stamp(self.source), stamp)
+            return verify(ledger, source_state=source_state)
+
+        with (self.windows_files(), patch.object(reader, "verify_batch_sources", side_effect=rewrite_then_verify),
+              self.assertRaisesRegex(ValueError, "批次原件在发布前变化")):
+            self.init_card()
+        self.assertFalse((self.run_dir / "complete.json").exists())
+
+    def test_windows_lock_acquires_and_releases_existing_file(self):
+        (self.root / ".reader-batch.lock").touch()
+        with self.windows_files() as (_, msvcrt):
+            with reader._batch_lock(self.run_dir):
+                fd, _, _ = msvcrt.locking.call_args.args
+                msvcrt.locking.assert_called_once_with(fd, msvcrt.LK_LOCK, 1)
+            self.assertEqual(msvcrt.locking.call_args_list,
+                             [call(fd, msvcrt.LK_LOCK, 1), call(fd, msvcrt.LK_UNLCK, 1)])
+
+    def test_windows_lock_rejects_replacement_between_precheck_and_open(self):
+        lock_path = self.root / ".reader-batch.lock"
+        replacement = self.root / "replacement.lock"
+        lock_path.write_bytes(b"A")
+        replacement.write_bytes(b"B")
+        info = lock_path.stat()
+        os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+        native_open = Path.open
+
+        def replace_then_open(path, *args, **kwargs):
+            if path == lock_path:
+                replacement.replace(path)
+            return native_open(path, *args, **kwargs)
+
+        with self.windows_files() as (_, msvcrt), patch.object(Path, "open", replace_then_open):
+            with self.assertRaisesRegex(ValueError, "锁文件身份已变化"), reader._batch_lock(self.run_dir):
+                self.fail("replacement lock was acquired")
+            msvcrt.locking.assert_not_called()
+        self.assertEqual(lock_path.read_bytes(), b"B")
+
+    def test_windows_lock_rejects_handle_and_path_identity_mismatch(self):
+        lock_path = self.root / ".reader-batch.lock"
+        with self.windows_files() as (proxy, msvcrt):
+            fstat = proxy.fstat
+
+            def mismatched(fd):
+                info = fstat(fd)
+                info.st_ino += 1
+                return info
+
+            with (patch.object(proxy, "fstat", side_effect=mismatched),
+                  self.assertRaisesRegex(ValueError, "锁文件身份已变化"), reader._batch_lock(self.run_dir)):
+                self.fail("mismatched lock was acquired")
+            msvcrt.locking.assert_not_called()
+        self.assertTrue(lock_path.is_file())
+
+    def test_windows_read_falls_back_to_ctime_without_birthtime(self):
+        original = self.source.read_bytes()
+        with self.windows_files(birthtime_ns=None) as (proxy, _):
+            raw, stamp = reader._read_regular(self.source, self.materials.MAX_BATCH_BYTES)
+            path_info = self.source.lstat()
+            self.assertFalse(hasattr(path_info, "st_birthtime_ns"))
+            self.assertEqual(raw, original)
+            self.assertEqual(stamp[-1], path_info.st_ctime_ns)
+            with self.source.open("rb") as stream:
+                opened = proxy.fstat(stream.fileno())
+            opened.st_ctime_ns += 1
+            with (patch.object(proxy, "fstat", return_value=opened),
+                  self.assertRaisesRegex(ValueError, "文件身份在读取前变化")):
+                reader._read_regular(self.source, self.materials.MAX_BATCH_BYTES)
+
+    def test_windows_read_preserves_zero_birthtime(self):
+        original = self.source.read_bytes()
+        with self.windows_files(birthtime_ns=0):
+            raw, stamp = reader._read_regular(self.source, self.materials.MAX_BATCH_BYTES)
+            self.assertEqual(raw, original)
+            self.assertEqual(stamp[-1], 0)
+
+    def test_posix_stamp_preserves_ctime_and_execute_bits(self):
+        with self.windows_files() as (proxy, _), patch.object(proxy, "name", "posix"):
+            info = self.source.lstat()
+            expected = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns)
+            self.assertEqual(reader._file_stamp(info), expected)
+            for field, changed_value in (("st_ctime_ns", info.st_ctime_ns + 1), ("st_mode", info.st_mode ^ 0o111)):
+                with self.subTest(field=field):
+                    changed = SimpleNamespace(**(vars(info) | {field: changed_value}))
+                    self.assertNotEqual(reader._file_stamp(changed), expected)
 
     def cmd(self, command, *args, source=True, **kwargs):
         suffix = ["--source", self.source] if source else []
