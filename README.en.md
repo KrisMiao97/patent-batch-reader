@@ -34,11 +34,15 @@ The fictional teaching text is the first Chinese version and contains only text.
 
 Open the [WorkBuddy share page](https://www.workbuddy.cn/share/asset?shareCode=HWn4SGpH98LxKEFO18qLQ7&sig=Dq8fPeGmlaHbLFzR) and follow the platform's instructions to add the WorkBuddy package.
 
+The WorkBuddy share page is an independent update channel. The terms supplied with its release apply.
+
 ### GitHub Release ZIP
 
-1. Download `patent-batch-reader-v<version>.zip` and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/KrisMiao97/patent-batch-reader/releases).
+1. Download the ZIP whose filename starts with `patent-batch-reader-v` and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/KrisMiao97/patent-batch-reader/releases).
 2. Compute the ZIP's SHA-256 and compare it with the entry for that file in `SHA256SUMS.txt`. Extract the ZIP and check that `SKILL.md` is at the top level of the `patent-batch-reader/` folder.
 3. Copy the entire `patent-batch-reader/` folder to the skills directory for Codex, Claude, or another host that supports Agent Skills. Follow the host's activation instructions.
+
+Check the license for the version you download. The [new license](LICENSE) applies starting with the commit that adopts it and to later versions that retain it. The last MIT commit, `499ab44a930d4776167a26d5c34748f893a0815c`, the published [v2026.12.23-r1 release](https://github.com/KrisMiao97/patent-batch-reader/releases/tag/v2026.12.23-r1), and earlier MIT release archives remain governed by the [MIT License](https://github.com/KrisMiao97/patent-batch-reader/blob/499ab44a930d4776167a26d5c34748f893a0815c/LICENSE) supplied at the time. You may continue to lawfully use, distribute, or resell those historical copies under the original MIT terms.
 
 Attach documents you are authorized to process and submit your first prompt. In Codex, you can copy this example.
 
@@ -61,4 +65,18 @@ The scripts process only authorized material. They do not automatically call ext
   <a href="https://github.com/oil-oil/beautify-github-readme"><img src="./assets/readme/made-with-beautify.svg" width="300" alt="README made with beautify-github-readme"></a>
 </p>
 
-[MIT License](LICENSE)
+## License and commercial licensing
+
+This project uses the [KrisMiao Free Internal Use & Restricted Redistribution License v1.0](LICENSE). Copyright (c) 2026 KrisMiao. The Chinese text prevails if interpretations of the Chinese and English texts differ.
+
+- **Free internal use.** Individuals, companies, universities, research institutes, law firms, and patent agencies may use the work free of charge on equipment or in private environments they control. This includes permitted professional deliverables. A human professional must substantively review each matter, exercise independent judgment, and take responsibility for the result. Clients receive only the final deliverable and the embedded resources and view-only rights strictly necessary to view or present it, with applicable notices preserved.
+- **Verbatim sharing.** You may mirror complete, unmodified official copies free of charge. Preserve the full license, copyright and third-party notices, and prominently identify the official repository link and exact version. Distributors may derive no direct or indirect commercial benefit, including ad revenue sharing or lead generation.
+- **Prior written authorization required.** Selling or reselling the work, offering it to third parties as a hosted service (including SaaS, APIs, agents, or human-intermediated on-demand service), bundling it into paid courses or communities, commercial integration for third parties or white-labeling, and public redistribution of modified or derivative versions all require prior written authorization. Standard verbatim forks on code hosting platforms and upstream pull requests are permitted within the license terms.
+
+For commercial licensing, contact KrisMiao through the [official website](https://krismiao.com). An inquiry or discussion does not grant authorization. Commercial rights take effect under a formally signed written agreement.
+
+This license applies starting with the commit that adopts it and to later versions that retain it. The last MIT commit, `499ab44a930d4776167a26d5c34748f893a0815c`, the published [v2026.12.23-r1 release](https://github.com/KrisMiao97/patent-batch-reader/releases/tag/v2026.12.23-r1), and earlier MIT release archives remain governed by the [MIT License](https://github.com/KrisMiao97/patent-batch-reader/blob/499ab44a930d4776167a26d5c34748f893a0815c/LICENSE) supplied at the time. Those earlier grants remain valid, and you may continue to lawfully use, distribute, or resell existing historical copies under the original MIT terms. The WorkBuddy share page is an independent update channel governed by the terms supplied with its release.
+
+### Community contributions
+
+If you voluntarily submit a pull request, patch, or code expressly intended for inclusion, you retain copyright and give KrisMiao perpetual dual-licensing rights to use your contribution under both this license and separate commercial licenses. Ordinary issue questions, bug reports, and attachments without express intent for inclusion are outside this provision by default.

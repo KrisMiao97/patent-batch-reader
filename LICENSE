@@ -1,21 +1,338 @@
-MIT License
+KrisMiao Free Internal Use & Restricted Redistribution License v1.0
+KrisMiao 自用免费与受限分发许可协议 v1.0
 
 Copyright (c) 2026 KrisMiao
+All rights reserved except as expressly granted below.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+========================================================================
+第一部分：中文许可条款（如有理解差异，以中文文本为准）
+========================================================================
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+版权所有 (c) 2026 KrisMiao。除本协议明确授予的权利外，许可人保留一切权利。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+一、定义
+1. “许可人”指 KrisMiao。
+2. “本作品”指首次明确载入本条款的提交及其后继续采用本条款的仓库版本中，
+   由许可人创作或许可人有权按本条款许可的全部内容，包括但不限于 Skill 规范、
+   提示词、工作流、说明文档、脚本、模板、数据结构、示例以及官方随该版本生成
+   的发行资产，但不包括第五条所指第三方组件、外部来源资料、采用本条款之前已
+   发布的历史压缩包或用户独立产出的工作成果。
+3. “内部自用”指由您（无论是个人，还是企业、高校、科研院所、律师事务所或专利
+   代理机构等同一法律主体及其受约束的正式员工）在您自行控制的设备或私有环境
+   （含自控私有云）中下载、安装、复制、备份、运行、适配和修改本作品，仅用于
+   您本人学习、研究或内部工作辅助。
+4. “合规专业交付”指在“内部自用”范围内，具备相应能力的专业人员（如研发人员、
+   专利代理师、律师或顾问）使用本作品辅助自身人工工作并向本机构或自身客户收
+   取独立专业服务费，前提是必须同时满足以下全部条件：
+   （1）专业人员须逐案进行实质性核验、独立作出专业判断并承担交付责任；
+   （2）客户仅获得最终工作成果及浏览、展示该成果所严格必需的嵌入资源与查看
+        权（须保留嵌入资源中既有的版权与第三方声明）；
+   （3）客户不得借此获得可复用的本作品技能包、生成器脚本、可提取复用的模板套
+        件，也不得获得面向客户的按需自动调用或批处理能力（即使不提供客户登录
+        入口或通过人工中转亦同）。
+   明确排除：代点按钮、机械转发工具原始输出、批量自动出件或按次售卖工具功能，
+   均不属于“合规专业交付”。
+   按上述条件产出的独立工作成果本身，不因辅助使用了本作品而整体受本协议约束。
+
+二、免费许可范围（允许做的事）
+在严格遵守本协议全部条款的前提下，许可人授予您一项非独占、全球范围、免费、
+并依第八条规定终止的许可，允许您：
+1. 下载、安装、内部复制备份、运行、使用本作品用于“内部自用”（含符合第一条
+   第 4 款条件的“合规专业交付”）；
+2. 仅在“内部自用”范围内研究、适配和修改本作品（允许同一法律主体内部受约束
+   员工在私有环境中共享内部修改版）；
+3. 免费分享本作品的官方仓库链接；并在代码托管平台（如 GitHub）上为向上游提
+   交贡献（Pull Request）或个人内部留存所必需的有限范围内进行正常 Fork、修
+   改与平台内展示；
+4. 在完全免费且零商业变现的前提下，进行完整、未修改官方副本的原样镜像搬运或
+   分享，但必须同时满足以下全部条件：
+   （1）仅限完整未作任何删改的官方副本，不得增删、篡改或夹带任何文件；
+   （2）完整保留本 LICENSE 文件、版权署名（Copyright (c) 2026 KrisMiao）、
+        全部第三方许可声明，并醒目标明官方 GitHub 仓库来源链接与对应版本号；
+   （3）上传者/搬运者不得借此获取任何直接或间接商业利益，严格禁止包括但不限
+        于：广告分成、商业获客留资、关注/加群/扫码解锁、免费或付费会员专享福
+        利、付费捆绑或收取安装/整理费（仅由通用托管平台独立展示且上传者未控
+        制、未参与分成、未借此获客的平台自带广告，不视为上传者获益）。
+除本条明确允许的情形外，未经许可人事先书面许可，不得对外公开发布本作品的修
+改版、衍生版，亦不得从事第三条所列任何受限行为。
+
+三、禁止的商业与受限行为（须另行取得书面商业授权）
+未经许可人事先书面商业授权，您不得直接或间接从事以下任何行为：
+1. 出售、转售与收费分发：以直接或间接收费、订阅、付费墙、会员费、付费安装
+   服务或任何其他商业对价方式，出售、转售、出租、分许可或分发本作品及其任何
+   修改/衍生版本（无论单独提供，还是打包进工具包、Skill 合集或模板包）。
+2. 托管、对外自动化与引流服务：将本作品或其修改/衍生版本的全部或任一核心功能，
+   部署、封装或提供给第三方作为托管服务、SaaS、API、小程序、网页工具、AI 智
+   能体/Bot、自动化平台或经人工中转的按需代跑服务（无论免费增值、免费/付费
+   会员制、按量计费、广告变现还是商业获客引流；如需纯公益公开在线演示亦须另
+   获书面许可）。
+3. 收费课程、训练营与付费社群配套：将本作品或其修改/衍生版本纳入收费课程、付
+   费训练营、付费知识社群或商业培训项目中，作为随课工具、配套安装包、会员专
+   享福利或商业赠品对外提供或分发（正常授课中口头提及或仅附官方 GitHub 公开
+   链接不在此限）。
+4. 商业产品集成与贴牌：将本作品、其修改/衍生版本或其中实质性部分集成进对外销
+   售或商业分发的商业软件产品，或进行商业贴牌（白标/OEM）、冒充原创对外发布。
+5. 违规搬运与公开二创分发：不符合第二条第 4 款条件的任何第三方搬运/镜像行为，
+   或未经书面许可对外公开发布本作品的修改版、衍生版（代码托管平台上正常的原
+   样 Fork 及向上游提 PR 协作除外）。
+
+四、署名与声明保留（不可豁免）
+您在任何使用、内部修改、合法原样镜像、合法展示或获书面商业授权的活动中，均
+不得删除、隐藏或篡改本许可协议、版权署名（Copyright (c) 2026 KrisMiao）以及
+本作品中随附的任何第三方开源许可与版权声明。单独取得的商业授权亦不豁免任何
+第三方开源组件本身的许可义务。
+
+五、第三方组件与外部资料边界
+1. 本仓库中随附或引用的第三方开源库、依赖或资源（例如适用仓库中按 MIT 协议
+   随附的 Three.js）继续完全受其各自原始许可协议约束；本协议不限制第三方原
+   始许可赋予的权利，亦不改变第三方权利状态。
+2. 公开专利文献、标准、公司披露及用户提供的输入资料，其著作权、专利权、数据
+   访问权限及商标权均仍归原权利人所有；本协议不授予任何第三方专利、数据库账
+   号或他人商标的使用许可。
+
+六、社区贡献授权
+如您自愿向本仓库提交 Pull Request、补丁或明确用于合并入库的代码贡献，您声明
+并保证您有权提交该贡献。您保留自身贡献的版权，并同时授予许可人一项永久、全
+球、非独占、免费、不可撤销的许可，允许许可人在本协议以及独立商业授权下使用、
+复制、修改、分发和再许可该贡献内容。普通 Issue 提问、缺陷反馈或未明示用于合
+并入库的附件不自动适用本条。
+
+七、历史版本不溯及与既有权利说明
+本许可仅适用于首次明确载入本条款的提交及其后继续采用本条款的版本中，许可人
+有权授权的内容。本许可既不追溯撤销此前已按 MIT 或其他有效协议公开发布的历史
+提交、发行包所授予的合法权利，亦不推定此前未附项目级许可的历史版本曾获 MIT
+许可或商业使用授权。历史版本与独立分发渠道均按其发布当时附带的有效授权判断。
+
+八、违约终止与补救
+1. 任何超出本协议授权范围的使用或分发均应立即停止。
+2. 如您故意违反第三条从事转售、收费分发、对外托管/代跑服务、商业贴牌或商业
+   引流搬运等行为，您在本协议下的全部授权立即自动终止。
+3. 如系首次非故意违反第四条或第二条第 4 款中的声明/来源标注要求（例如遗漏署
+   名或官方链接），且您在收到许可人书面通知后 30 日内完成完整纠正并消除影响，
+   您的合法自用与合规分享授权可予保留或恢复；逾期未纠正或再次违约的，授权自
+   动终止。
+4. 授权终止不影响违约前已产生的法律责任，亦不影响您另行依法取得的书面商业授
+   权或第三方开源组件自身授予的独立许可。
+
+九、免责声明与责任限制
+【重要提示】本作品按“现状”提供。在适用法律允许的最大范围内，许可人不作任何
+明示或默示担保，包括但不限于适销性、特定用途适用性、结果准确性及不侵权担保。
+使用本作品生成的原始输出（包括但不限于审稿意见、技术拆解、研发路线、图解或
+分析报告）均不构成正式法律意见、专利性判断或侵权结论，在用于任何专业或商业
+决策前，必须由具备资质的专业人员独立核验。
+在适用法律允许的最大范围内，许可人在任何情况下均不对因使用、无法使用或分发
+本作品而产生的任何直接、间接、附带、特殊或衍生损害承担赔偿责任；但适用法律
+明确规定不得免除的法定责任（如故意或重大过失致损等）除外。
+
+十、商业授权联系入口
+如需申请书面商业授权（包括商业再分发、托管/SaaS/API/智能体部署、收费课程配
+套或定制商业许可），请联系 KrisMiao：
+https://krismiao.com
+（注：发送咨询或洽谈本身不构成授权，商业授权仅以许可人正式签署的书面协议为准。）
+
+十一、文本效力
+本协议同时提供中文与英文文本。如两种语言文本在理解上存在不一致，以中文文本
+为准。本条仅约定文本解释优先顺序，不替代适用法律的强制性规定。
+
+========================================================================
+PART II: ENGLISH VERSION (FOR REFERENCE; CHINESE VERSION PREVAILS)
+========================================================================
+
+Copyright (c) 2026 KrisMiao
+All rights reserved except as expressly granted below.
+
+1. Definitions
+   (a) "Licensor" means KrisMiao.
+   (b) "Work" means all material authored by the Licensor or that the
+       Licensor is entitled to license under these terms, beginning with
+       the first commit expressly adopting this License and continuing
+       in versions that retain it, including Skill specifications,
+       prompts, workflows, documentation, scripts, templates, schemas,
+       examples, and official generated packaging assets produced for
+       that version, excluding Third-Party Components, External
+       Materials, historical archives published prior to adoption of
+       this License, and independent user deliverables.
+   (c) "Internal Use" means downloading, installing, copying, backing
+       up, running, adapting, and modifying the Work on equipment or
+       private environments (including controlled private clouds)
+       controlled by you—whether as an individual or as a single legal
+       entity (such as a company, university, research institute, law
+       firm, or patent agency) and its bound employees—solely for
+       personal study, research, or internal work support.
+   (d) "Permitted Professional Deliverables" means using the Work under
+       Internal Use to charge for independent professional deliverables
+       or services, provided all of the following conditions are met:
+       (i)   a human professional substantively reviews each matter,
+             exercises independent judgment, and takes professional
+             responsibility for the result;
+       (ii)  clients receive only the final deliverable and the embedded
+             viewer resources strictly necessary to view or present that
+             deliverable, with view-only rights and all existing
+             copyright and third-party notices preserved; and
+       (iii) clients do not receive reusable Skills, generator scripts,
+             extractable reusable template kits, or on-demand/batch
+             processing access (even without client login or through a
+             human intermediary).
+       Push-button execution for third parties, mechanical forwarding of
+       raw tool outputs, automated batch production for third parties,
+       and pay-per-use tool access are expressly excluded. Independent
+       deliverables meeting these conditions are not governed as a whole
+       by this License solely because the Work assisted in creating
+       them.
+
+2. Grant of Free License (Permitted Uses)
+   Subject to full compliance with this License, the Licensor grants you
+   a non-exclusive, worldwide, royalty-free license, terminable as
+   provided in Section 8, to:
+   (a) download, install, internally copy/back up, run, and use the Work
+       for Internal Use (including Permitted Professional Deliverables);
+   (b) study, adapt, and modify the Work solely for Internal Use
+       (including internal sharing of adapted versions among bound
+       employees of the same legal entity in private environments);
+   (c) share links to the official repository free of charge, and
+       perform standard platform forks, modifications, and displays on
+       the code hosting platform solely to the extent necessary to
+       contribute upstream pull requests or maintain private internal
+       use; and
+   (d) redistribute or mirror complete, verbatim, unmodified official
+       copies of the Work strictly free of charge and with zero
+       uploader-side commercial benefit, provided all of the following
+       conditions are met:
+       (i)   only complete, unmodified official copies are shared, with
+             no files added, removed, or altered;
+       (ii)  this entire LICENSE file, the copyright notice
+             ("Copyright (c) 2026 KrisMiao"), all third-party notices,
+             the official GitHub repository link, and the exact version
+             reference are prominently preserved; and
+       (iii) the uploader/distributor derives no direct or indirect
+             commercial benefit, strictly excluding ad revenue sharing,
+             lead generation or contact capture, follow/QR-code/group
+             unlock gates, free or paid membership perks, paid bundling,
+             or installation/curation fees (generic platform-wide ads
+             displayed independently by a general hosting platform that
+             the uploader neither controls nor monetizes and does not
+             use for lead generation are not deemed uploader benefit).
+   Except as expressly permitted in this Section, you may not publicly
+   distribute modified or derivative versions of the Work or engage in
+   any restricted activity under Section 3 without prior written
+   permission from the Licensor.
+
+3. Prohibited Commercial & Restricted Uses (Written Commercial License Required)
+   Without a separate prior written commercial license from the
+   Licensor, you may NOT, directly or indirectly:
+   (a) Sale, Resale & Paid Distribution: sell, resell, rent, lease,
+       sublicense, or distribute the Work or any modified/derivative
+       version for any direct or indirect fee, subscription, paywall,
+       membership fee, paid installation service, or other commercial
+       consideration, whether standalone or bundled inside a toolkit,
+       skill pack, or template bundle.
+   (b) Hosted, Automated & Lead-Gen Services: deploy, wrap, or offer the
+       Work or any modified/derivative version—or any core feature
+       thereof—to third parties as a hosted service, SaaS, API,
+       mini-program, web tool, AI agent, bot, automated platform, or
+       human-intermediated on-demand service (whether freemium, free or
+       paid membership-gated, pay-per-use, ad-supported, or used for
+       commercial lead generation; purely non-commercial public hosted
+       demos also require prior written permission).
+   (c) Paid Courses, Bootcamps & Paid Communities: include, bundle, or
+       provide the Work or any modified/derivative version as courseware,
+       downloadable packages, member-only perks, or commercial bonuses
+       in paid courses, bootcamps, paid communities, or commercial
+       training programs (merely mentioning the Work or linking to the
+       official public repository during instruction is permitted).
+   (d) Commercial Product Integration & White-Labeling: incorporate the
+       Work, any modified/derivative version, or any substantial portion
+       thereof into a commercial software product distributed to third
+       parties, or white-label, rebrand, or misrepresent the Work as
+       your own original product.
+   (e) Non-Compliant Mirrors & Public Derivatives: redistribute or
+       mirror copies outside the strict conditions of Section 2(d), or
+       publicly distribute modified or derivative versions (other than
+       standard upstream platform forks/PRs).
+
+4. Preservation of Notices (Non-Waivable)
+   In any use, internal modification, compliant verbatim mirroring,
+   lawful display, or separately licensed commercial activity, you may
+   not remove, obscure, or alter this License, the copyright notice
+   ("Copyright (c) 2026 KrisMiao"), or any third-party license or
+   attribution notices included with the Work. A separate commercial
+   license never waives third-party open-source license obligations.
+
+5. Third-Party Components & External Materials
+   (a) Third-party open-source libraries, dependencies, or assets
+       included in or referenced by this repository (for example,
+       Three.js distributed under the MIT License in applicable
+       repositories) remain governed solely by their own original
+       licenses. Nothing in this License restricts rights granted by or
+       alters those third-party licenses.
+   (b) Public patents, standards, company disclosures, and user-supplied
+       materials remain subject to the rights of their respective rights
+       holders. This License grants no patent, database access, or
+       third-party trademark rights.
+
+6. Contributions
+   If you voluntarily submit pull requests, patches, or code expressly
+   intended for inclusion in this repository, you represent that you
+   have the right to submit them. You retain copyright in your
+   contributions and grant the Licensor a perpetual, worldwide,
+   non-exclusive, royalty-free, irrevocable license to use, reproduce,
+   modify, distribute, and sublicense your contributions under both this
+   License and separate commercial licenses. Ordinary issue questions,
+   bug reports, or attachments not submitted for inclusion are not
+   automatically governed by this Section.
+
+7. Prospective Application & Historical Versions
+   This License applies to material the Licensor is entitled to license,
+   beginning with the first commit expressly adopting these terms and
+   continuing in versions that retain them. It neither revokes earlier
+   grants validly made under the MIT License or other prior terms nor
+   implies that any earlier material without a project-level license was
+   licensed under MIT or authorized for commercial use. Historical
+   commits, archives, and independent distribution channels remain
+   governed by the terms effective when they were published.
+
+8. Termination & Cure
+   (a) Any unauthorized use or distribution must cease immediately.
+   (b) Intentional violation of Section 3 (such as resale, paid
+       distribution, hosted/intermediated services, white-labeling, or
+       commercial/lead-gen mirroring) automatically and immediately
+       terminates your rights under this License.
+   (c) For a first unintentional violation of Section 4 or the notice/
+       provenance requirements of Section 2(d) (such as accidental
+       omission of attribution or official link), your lawful Internal
+       Use and compliant sharing rights may be preserved or reinstated
+       if you fully correct the breach and eliminate its effects within
+       30 days after receiving written notice from the Licensor;
+       failure to do so or any repeat violation automatically
+       terminates your rights.
+   (d) Termination does not affect prior accrued liabilities, separate
+       written commercial agreements, or independent rights granted by
+       third-party open-source licenses.
+
+9. Disclaimer of Warranty & Limitation of Liability
+   IMPORTANT: THE WORK IS PROVIDED "AS IS". TO THE MAXIMUM EXTENT
+   PERMITTED BY APPLICABLE LAW, THE LICENSOR DISCLAIMS ALL WARRANTIES,
+   EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE, ACCURACY, AND NONINFRINGEMENT. RAW OUTPUTS
+   GENERATED USING THE WORK DO NOT CONSTITUTE FORMAL LEGAL ADVICE OR
+   PATENTABILITY/INFRINGEMENT DETERMINATIONS AND MUST BE INDEPENDENTLY
+   VERIFIED BY QUALIFIED PROFESSIONALS BEFORE PROFESSIONAL OR COMMERCIAL
+   DECISIONS. TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE
+   LICENSOR SHALL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   SPECIAL, OR CONSEQUENTIAL DAMAGES ARISING FROM THE USE, INABILITY TO
+   USE, OR DISTRIBUTION OF THE WORK, EXCEPT FOR MANDATORY LIABILITIES
+   THAT CANNOT BE EXCLUDED UNDER APPLICABLE LAW.
+
+10. Commercial Licensing Contact
+    To request written commercial authorization (including commercial
+    redistribution, hosted/SaaS/API/bot deployment, paid training
+    bundling, or custom commercial licensing), please contact KrisMiao:
+    https://krismiao.com
+    (Submitting an inquiry does not grant any license; commercial rights
+    take effect only upon execution of a separate written agreement.)
+
+11. Governing Language
+    This License is provided in both Chinese and English. In the event
+    of any discrepancy or conflict in interpretation, the Chinese
+    version shall prevail. This clause governs text interpretation only
+    and does not override mandatory provisions of applicable law.
